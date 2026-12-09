@@ -303,15 +303,181 @@ export const VERIFICATION_STATUS_META: Record<VerificationStatus, { label: strin
   [VerificationStatus.REQUIRES_CORRECTION]: { label: 'Correction Requested' },
 };
 
-export const ELECTION_CATEGORY_OPTIONS = [
-  'House of Representatives (Funtua/Dandume)',
-  'Presidential',
-  'Senatorial (Katsina South)',
-  'Governorship',
-  'State House of Assembly',
+export type ElectionStageKey = 'FEDERAL' | 'STATE';
+
+export type ElectionCategoryKey =
+  | 'PRESIDENTIAL'
+  | 'SENATORIAL'
+  | 'HOUSE_OF_REPS'
+  | 'GOVERNORSHIP'
+  | 'STATE_ASSEMBLY';
+
+export interface ElectionCategoryDefinition {
+  key: ElectionCategoryKey;
+  stage: ElectionStageKey;
+  stageLabel: string;
+  label: string;
+  shortLabel: string;
+  constituencyScopeLabel: string;
+  sortOrder: number;
+}
+
+export const ELECTION_STAGES: ReadonlyArray<{
+  key: ElectionStageKey;
+  label: string;
+  shortLabel: string;
+  categories: readonly ElectionCategoryKey[];
+}> = [
+  {
+    key: 'FEDERAL',
+    label: 'Stage One: Federal Elections',
+    shortLabel: 'Federal Elections',
+    categories: ['PRESIDENTIAL', 'SENATORIAL', 'HOUSE_OF_REPS'],
+  },
+  {
+    key: 'STATE',
+    label: 'Stage Two: State Elections',
+    shortLabel: 'State Elections',
+    categories: ['GOVERNORSHIP', 'STATE_ASSEMBLY'],
+  },
 ] as const;
 
-export type ElectionCategory = (typeof ELECTION_CATEGORY_OPTIONS)[number];
+export const ELECTION_CATEGORY_KEYS: readonly ElectionCategoryKey[] = [
+  'PRESIDENTIAL',
+  'SENATORIAL',
+  'HOUSE_OF_REPS',
+  'GOVERNORSHIP',
+  'STATE_ASSEMBLY',
+] as const;
+
+export const ELECTION_CATEGORY_META: Record<ElectionCategoryKey, ElectionCategoryDefinition> = {
+  PRESIDENTIAL: {
+    key: 'PRESIDENTIAL',
+    stage: 'FEDERAL',
+    stageLabel: 'Stage One: Federal Elections',
+    label: 'Presidential Election',
+    shortLabel: 'Presidential',
+    constituencyScopeLabel: 'National (Funtua–Dandume PU Collation)',
+    sortOrder: 1,
+  },
+  SENATORIAL: {
+    key: 'SENATORIAL',
+    stage: 'FEDERAL',
+    stageLabel: 'Stage One: Federal Elections',
+    label: 'Senatorial Election (Katsina South)',
+    shortLabel: 'Senatorial',
+    constituencyScopeLabel: 'Katsina South Senatorial District',
+    sortOrder: 2,
+  },
+  HOUSE_OF_REPS: {
+    key: 'HOUSE_OF_REPS',
+    stage: 'FEDERAL',
+    stageLabel: 'Stage One: Federal Elections',
+    label: 'House of Representatives Election (Funtua/Dandume)',
+    shortLabel: 'House of Reps',
+    constituencyScopeLabel: 'Funtua / Dandume Federal Constituency',
+    sortOrder: 3,
+  },
+  GOVERNORSHIP: {
+    key: 'GOVERNORSHIP',
+    stage: 'STATE',
+    stageLabel: 'Stage Two: State Elections',
+    label: 'Governorship Election (Katsina State)',
+    shortLabel: 'Governorship',
+    constituencyScopeLabel: 'Katsina State',
+    sortOrder: 4,
+  },
+  STATE_ASSEMBLY: {
+    key: 'STATE_ASSEMBLY',
+    stage: 'STATE',
+    stageLabel: 'Stage Two: State Elections',
+    label: 'State House of Assembly Election',
+    shortLabel: 'State Assembly',
+    constituencyScopeLabel: 'State Assembly Constituencies (Funtua & Dandume)',
+    sortOrder: 5,
+  },
+};
+
+export type ElectionCategoryOpenState = 'OPEN' | 'CLOSED';
+export type ElectionCategoryStates = Record<ElectionCategoryKey, ElectionCategoryOpenState>;
+
+export const DEFAULT_ELECTION_CATEGORY_STATES: ElectionCategoryStates = {
+  PRESIDENTIAL: 'OPEN',
+  SENATORIAL: 'OPEN',
+  HOUSE_OF_REPS: 'OPEN',
+  GOVERNORSHIP: 'OPEN',
+  STATE_ASSEMBLY: 'OPEN',
+};
+
+export function normalizeElectionCategory(raw?: string | null): ElectionCategoryKey {
+  const value = (raw || '').trim();
+  if (!value) return 'HOUSE_OF_REPS';
+  const upper = value.toUpperCase();
+  if (
+    upper === 'PRESIDENTIAL' ||
+    upper === 'SENATORIAL' ||
+    upper === 'HOUSE_OF_REPS' ||
+    upper === 'GOVERNORSHIP' ||
+    upper === 'STATE_ASSEMBLY'
+  ) {
+    return upper;
+  }
+  const lower = value.toLowerCase();
+  if (lower.includes('president')) return 'PRESIDENTIAL';
+  if (lower.includes('senat')) return 'SENATORIAL';
+  if (lower.includes('govern')) return 'GOVERNORSHIP';
+  if (lower.includes('state assembly') || lower.includes('state house')) return 'STATE_ASSEMBLY';
+  return 'HOUSE_OF_REPS';
+}
+
+export function getElectionCategoryLabel(raw?: string | null, short = false): string {
+  const key = normalizeElectionCategory(raw);
+  return short ? ELECTION_CATEGORY_META[key].shortLabel : ELECTION_CATEGORY_META[key].label;
+}
+
+export function getElectionStageForCategory(raw?: string | null): ElectionStageKey {
+  return ELECTION_CATEGORY_META[normalizeElectionCategory(raw)].stage;
+}
+
+export function resolveElectionCategoryStates(
+  settings?: GlobalSettings | null
+): ElectionCategoryStates {
+  const raw = settings?.electionCategoryStates;
+  return {
+    PRESIDENTIAL: raw?.PRESIDENTIAL === 'CLOSED' ? 'CLOSED' : 'OPEN',
+    SENATORIAL: raw?.SENATORIAL === 'CLOSED' ? 'CLOSED' : 'OPEN',
+    HOUSE_OF_REPS: raw?.HOUSE_OF_REPS === 'CLOSED' ? 'CLOSED' : 'OPEN',
+    GOVERNORSHIP: raw?.GOVERNORSHIP === 'CLOSED' ? 'CLOSED' : 'OPEN',
+    STATE_ASSEMBLY: raw?.STATE_ASSEMBLY === 'CLOSED' ? 'CLOSED' : 'OPEN',
+  };
+}
+
+export function isElectionCategoryOpen(
+  settings: GlobalSettings | null | undefined,
+  category?: string | null
+): boolean {
+  const key = normalizeElectionCategory(category);
+  const states = resolveElectionCategoryStates(settings);
+  return states[key] !== 'CLOSED';
+}
+
+export function getApprovedPuDocId(puId: string, category?: string | null): string {
+  return `${puId}__${normalizeElectionCategory(category)}`;
+}
+
+export function getAggregatedResultDocId(
+  category: ElectionCategoryKey,
+  scopeType: 'WARD' | 'LGA' | 'CONSTITUENCY',
+  scopeId: string
+): string {
+  if (scopeType === 'WARD') return `cat_${category}__ward_${scopeId}`;
+  if (scopeType === 'LGA') return `cat_${category}__lga_${scopeId}`;
+  return `cat_${category}__constituency_all`;
+}
+
+export const ELECTION_CATEGORY_OPTIONS = ELECTION_CATEGORY_KEYS;
+
+export type ElectionCategory = ElectionCategoryKey;
 
 export const BVAS_STATUS_OPTIONS = [
   'Functional',
@@ -441,6 +607,7 @@ export interface GlobalSettings {
   whatsappGroupName?: string;
   whatsappGroupUrl?: string;
   whatsappGroupEnabled?: boolean;
+  electionCategoryStates?: Partial<ElectionCategoryStates>;
   updatedByUid: string;
   updatedAt?: FirestoreTime;
 }
@@ -474,6 +641,29 @@ export interface PartyConfig {
   updatedByUid: string;
   updatedByName: string;
   updatedAt?: FirestoreTime;
+}
+
+export interface ElectionCandidate {
+  id: string;
+  electionCategory: ElectionCategoryKey;
+  partyCode: string;
+  partyName: string;
+  candidateName: string;
+  runningMateName?: string;
+  ballotOrder: number;
+  isActive: boolean;
+  updatedByUid: string;
+  updatedByName: string;
+  createdAt?: FirestoreTime;
+  updatedAt?: FirestoreTime;
+}
+
+export interface CandidateVoteBreakdownEntry {
+  candidateId: string;
+  partyCode: string;
+  partyName: string;
+  candidateName: string;
+  votes: number;
 }
 
 export interface UserAccount {
@@ -710,11 +900,13 @@ export interface ResultSubmission {
   wardName: string;
   submittedByUid: string;
   submittedByName: string;
-  electionCategory?: string;
+  electionCategory?: ElectionCategoryKey | string;
   apcVotes?: number;
   pdpVotes?: number;
   adcVotes?: number;
   othersVotes?: number;
+  candidateVotes?: Record<string, number>;
+  candidateBreakdown?: CandidateVoteBreakdownEntry[];
   registeredVoters: number;
   accreditedVoters: number;
   validVotes: number;
@@ -752,10 +944,13 @@ export interface ResultHistoryEntry {
   note: string;
   actorUid: string;
   actorName: string;
+  electionCategory?: ElectionCategoryKey | string;
   apcVotes?: number;
   pdpVotes?: number;
   adcVotes?: number;
   othersVotes?: number;
+  candidateVotes?: Record<string, number>;
+  candidateBreakdown?: CandidateVoteBreakdownEntry[];
   registeredVoters: number;
   accreditedVoters: number;
   validVotes: number;
@@ -772,6 +967,7 @@ export interface ApprovedPuResult {
   lgaId: LgaId;
   wardId: string;
   wardName: string;
+  electionCategory?: ElectionCategoryKey | string;
   sourceSubmissionId: string;
   submittedByUid: string;
   submittedByName: string;
@@ -781,6 +977,8 @@ export interface ApprovedPuResult {
   pdpVotes: number;
   adcVotes: number;
   othersVotes: number;
+  candidateVotes?: Record<string, number>;
+  candidateBreakdown?: CandidateVoteBreakdownEntry[];
   registeredVoters: number;
   accreditedVoters: number;
   validVotes: number;
@@ -797,11 +995,14 @@ export interface AggregatedResult {
   lgaId: string;
   wardId: string;
   label: string;
+  electionCategory?: ElectionCategoryKey | string;
   verifiedPuCount: number;
   apcVotes: number;
   pdpVotes: number;
   adcVotes: number;
   othersVotes: number;
+  candidateVotes?: Record<string, number>;
+  candidateBreakdown?: CandidateVoteBreakdownEntry[];
   registeredVoters: number;
   accreditedVoters: number;
   validVotes: number;
@@ -813,14 +1014,18 @@ export interface AggregatedResult {
 
 export interface PublicVerifiedResult {
   id: string;
+  puId?: string;
   puCode: string;
   puName: string;
   wardName: string;
   lgaId: LgaId;
+  electionCategory?: ElectionCategoryKey | string;
   apcVotes?: number;
   pdpVotes?: number;
   adcVotes?: number;
   othersVotes?: number;
+  candidateVotes?: Record<string, number>;
+  candidateBreakdown?: CandidateVoteBreakdownEntry[];
   registeredVoters: number;
   accreditedVoters: number;
   validVotes: number;

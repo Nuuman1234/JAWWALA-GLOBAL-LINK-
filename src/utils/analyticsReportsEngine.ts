@@ -15,11 +15,14 @@ import {
   VerificationStatus,
   formatFirestoreTime,
   getEffectiveTaskStatus,
+  getElectionCategoryLabel,
   isIncidentActive,
   isPuReporting,
+  normalizeElectionCategory,
   type AgentCheckIn,
   type ApprovedPuResult,
   type AutomaticReportCategory,
+  type ElectionCategoryKey,
   type FirestoreTime,
   type IncidentReport,
   type LgaId,
@@ -84,6 +87,7 @@ export interface AnalyticsReportFilters {
   officerUid: 'all' | string;
   incidentCategory?: 'all' | string;
   submissionStatus?: 'all' | string;
+  electionCategory?: 'ALL' | ElectionCategoryKey;
   category: AutomaticReportCategory;
 }
 
@@ -245,6 +249,9 @@ export function computeScopeLabel(
     const o = users.find((x) => x.uid === filters.officerUid);
     parts.push(o ? `Officer: ${o.displayName}` : 'Selected Officer');
   }
+  if (filters.electionCategory && filters.electionCategory !== 'ALL') {
+    parts.push(getElectionCategoryLabel(filters.electionCategory));
+  }
   return parts.join(' · ');
 }
 
@@ -252,7 +259,7 @@ export function computeAnalyticsDashboardMetrics(
   inputs: AnalyticsDatasetInputs,
   filters: Pick<
     AnalyticsReportFilters,
-    'startDateIso' | 'endDateIso' | 'lgaId' | 'wardId' | 'puId' | 'officerUid'
+    'startDateIso' | 'endDateIso' | 'lgaId' | 'wardId' | 'puId' | 'officerUid' | 'electionCategory'
   >,
   nowMs: number = Date.now()
 ): AnalyticsDashboardMetrics {
@@ -307,6 +314,13 @@ export function computeAnalyticsDashboardMetrics(
     if (filters.wardId !== 'all' && r.wardId !== filters.wardId) return false;
     if (filters.puId !== 'all' && r.puId !== filters.puId) return false;
     if (filters.officerUid !== 'all' && r.submittedByUid !== filters.officerUid) return false;
+    if (
+      filters.electionCategory &&
+      filters.electionCategory !== 'ALL' &&
+      normalizeElectionCategory(r.electionCategory) !== filters.electionCategory
+    ) {
+      return false;
+    }
     return isWithinDateRange(
       r.clientCreatedAtIso || r.updatedAt || r.createdAt,
       filters.startDateIso,
@@ -316,7 +330,8 @@ export function computeAnalyticsDashboardMetrics(
 
   const canonicalApproved = getCanonicalApprovedPuResults(
     inputs.approvedPuResults,
-    inputs.results
+    inputs.results,
+    filters.electionCategory || 'ALL'
   ).filter((a) => {
     if (filters.lgaId !== 'all' && a.lgaId !== filters.lgaId) return false;
     if (filters.wardId !== 'all' && a.wardId !== filters.wardId) return false;
@@ -535,6 +550,13 @@ export function buildAutomaticReportData(
     if (filters.wardId !== 'all' && r.wardId !== filters.wardId) return false;
     if (filters.puId !== 'all' && r.puId !== filters.puId) return false;
     if (filters.officerUid !== 'all' && r.submittedByUid !== filters.officerUid) return false;
+    if (
+      filters.electionCategory &&
+      filters.electionCategory !== 'ALL' &&
+      normalizeElectionCategory(r.electionCategory) !== filters.electionCategory
+    ) {
+      return false;
+    }
     return isWithinDateRange(
       r.clientCreatedAtIso || r.updatedAt || r.createdAt,
       filters.startDateIso,
@@ -889,7 +911,7 @@ export function buildAutomaticReportData(
       'Election Category',
       'Verification Status',
       'Valid / Cast',
-      'APC / PDP / ADC / OTH',
+      'Candidate / Party Breakdown',
       'EC8A Sheet',
       'Discrepancy Flag',
       'Submitted By',
@@ -900,10 +922,12 @@ export function buildAutomaticReportData(
       r.puName,
       r.wardName,
       LGA_DEFINITIONS[r.lgaId]?.shortName || r.lgaId,
-      r.electionCategory || 'House of Representatives',
+      getElectionCategoryLabel(r.electionCategory),
       VERIFICATION_STATUS_META[r.verificationStatus]?.label || r.verificationStatus,
       `${r.validVotes} / ${r.totalVotesCast}`,
-      `${r.apcVotes ?? 0} / ${r.pdpVotes ?? 0} / ${r.adcVotes ?? 0} / ${r.othersVotes ?? 0}`,
+      Array.isArray(r.candidateBreakdown) && r.candidateBreakdown.length > 0
+        ? r.candidateBreakdown.map((b) => `${b.partyCode}:${b.votes}`).join(' · ')
+        : `${r.apcVotes ?? 0} / ${r.pdpVotes ?? 0} / ${r.adcVotes ?? 0} / ${r.othersVotes ?? 0}`,
       r.ec8aImageBase64 ? 'Attached' : 'Not attached',
       r.discrepancyFlag ? r.discrepancySummary || 'Flagged' : 'Clear',
       r.submittedByName,

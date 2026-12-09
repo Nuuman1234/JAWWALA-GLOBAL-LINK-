@@ -19,6 +19,8 @@ import { EmptyState } from '../components/EmptyState';
 import { PartyLogo } from '../components/PartyLogo';
 import { VerificationStatusBadge } from '../components/StatusBadge';
 import {
+  ELECTION_CATEGORY_META,
+  ELECTION_STAGES,
   FIXED_PARTIES,
   LGA_DEFINITIONS,
   UserRole,
@@ -26,6 +28,10 @@ import {
   canApprovePublicResults,
   formatFirestoreTime,
   getAuthorizedLgas,
+  getElectionCategoryLabel,
+  normalizeElectionCategory,
+  type ElectionCandidate,
+  type ElectionCategoryKey,
   type LgaId,
   type PartyCode,
   type PartyConfig,
@@ -33,7 +39,10 @@ import {
   type ResultSubmission,
   type UserAccount,
 } from '../types/fdmis';
-import { analyzeResultDiscrepancies } from '../utils/aggregationEngine';
+import {
+  analyzeResultDiscrepancies,
+  getPartyVisualTheme,
+} from '../utils/aggregationEngine';
 import {
   fetchResultHistory,
   reviewResultSubmission,
@@ -43,6 +52,7 @@ interface VerificationCenterPageProps {
   user: UserAccount;
   results: ResultSubmission[];
   partyConfigs: Record<PartyCode, PartyConfig | null>;
+  electionCandidates?: ElectionCandidate[];
 }
 
 export function VerificationCenterPage({
@@ -54,6 +64,7 @@ export function VerificationCenterPage({
   const canPublishPublic = canApprovePublicResults(user.role);
   const isFullAdmin = user.role === UserRole.FULL_CONTROL_ADMIN;
 
+  const [categoryFilter, setCategoryFilter] = useState<'ALL' | ElectionCategoryKey>('ALL');
   const [lgaFilter, setLgaFilter] = useState<'all' | LgaId>('all');
   const [statusFilter, setStatusFilter] = useState<'ALL' | VerificationStatus>('ALL');
   const [search, setSearch] = useState('');
@@ -75,6 +86,12 @@ export function VerificationCenterPage({
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return results.filter((r) => {
+      if (
+        categoryFilter !== 'ALL' &&
+        normalizeElectionCategory(r.electionCategory) !== categoryFilter
+      ) {
+        return false;
+      }
       if (lgaFilter !== 'all' && r.lgaId !== lgaFilter) return false;
       if (statusFilter !== 'ALL' && r.verificationStatus !== statusFilter) return false;
       if (!q) return true;
@@ -85,29 +102,33 @@ export function VerificationCenterPage({
         r.submittedByName.toLowerCase().includes(q)
       );
     });
-  }, [results, lgaFilter, statusFilter, search]);
+  }, [results, categoryFilter, lgaFilter, statusFilter, search]);
 
   const counts = useMemo(() => {
+    const scoped =
+      categoryFilter === 'ALL'
+        ? results
+        : results.filter((r) => normalizeElectionCategory(r.electionCategory) === categoryFilter);
     return {
-      awaiting: results.filter(
+      awaiting: scoped.filter(
         (r) =>
           r.verificationStatus === VerificationStatus.SUBMITTED ||
           r.verificationStatus === VerificationStatus.PENDING_VERIFICATION ||
           r.verificationStatus === VerificationStatus.UNDER_REVIEW ||
           r.verificationStatus === VerificationStatus.DISCREPANCY_DETECTED
       ).length,
-      discrepancies: results.filter(
+      discrepancies: scoped.filter(
         (r) =>
           r.verificationStatus === VerificationStatus.DISCREPANCY_DETECTED ||
           Boolean(r.discrepancyFlag)
       ).length,
-      verified: results.filter((r) => r.verificationStatus === VerificationStatus.VERIFIED).length,
-      correction: results.filter(
+      verified: scoped.filter((r) => r.verificationStatus === VerificationStatus.VERIFIED).length,
+      correction: scoped.filter(
         (r) => r.verificationStatus === VerificationStatus.REQUIRES_CORRECTION
       ).length,
-      publicApproved: results.filter((r) => r.publiclyApproved).length,
+      publicApproved: scoped.filter((r) => r.publiclyApproved).length,
     };
-  }, [results]);
+  }, [results, categoryFilter]);
 
   const reviewDiscrepancy = useMemo(
     () => (reviewTarget ? analyzeResultDiscrepancies(reviewTarget, results) : null),
@@ -266,6 +287,23 @@ export function VerificationCenterPage({
             placeholder="Search PU code, name, ward, or agent..."
             className="min-h-[44px] w-full rounded-lg border border-slate-300 px-3 text-sm sm:max-w-xs"
           />
+          <select
+            aria-label="Filter election category"
+            value={categoryFilter}
+            onChange={(e) => setCategoryFilter(e.target.value as 'ALL' | ElectionCategoryKey)}
+            className="min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 text-sm"
+          >
+            <option value="ALL">All Election Categories</option>
+            {ELECTION_STAGES.map((stage) => (
+              <optgroup key={stage.key} label={stage.shortLabel}>
+                {stage.categories.map((catKey) => (
+                  <option key={catKey} value={catKey}>
+                    {ELECTION_CATEGORY_META[catKey].shortLabel}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+          </select>
           {authorizedLgas.length > 1 ? (
             <select
               aria-label="Filter LGA"
@@ -310,8 +348,9 @@ export function VerificationCenterPage({
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
                   <th className="px-4 py-3">Polling Unit</th>
+                  <th className="px-4 py-3">Category</th>
                   <th className="px-4 py-3">Ward · LGA</th>
-                  <th className="px-4 py-3">4-Party Breakdown</th>
+                  <th className="px-4 py-3">Candidate / Party Breakdown</th>
                   <th className="px-4 py-3 text-right">Accredited</th>
                   <th className="px-4 py-3 text-right">Total Cast</th>
                   <th className="px-4 py-3">Status</th>
@@ -344,25 +383,55 @@ export function VerificationCenterPage({
                           </span>
                         ) : null}
                       </td>
+                      <td className="px-4 py-3 text-xs whitespace-nowrap">
+                        <span className="inline-block rounded border border-slate-200 bg-slate-100 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+                          {getElectionCategoryLabel(sub.electionCategory, true)}
+                        </span>
+                      </td>
                       <td className="px-4 py-3 text-xs text-slate-700 whitespace-nowrap">
                         {sub.wardName} · {LGA_DEFINITIONS[sub.lgaId]?.shortName}
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex flex-wrap items-center gap-2">
-                          {FIXED_PARTIES.map((p) => (
-                            <span
-                              key={p.code}
-                              className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] text-slate-800 tabular-nums"
-                            >
-                              <PartyLogo
-                                partyCode={p.code}
-                                partyConfig={partyConfigs[p.code]}
-                                size="xs"
-                              />
-                              <span>{p.code}:</span>
-                              <strong>{scores[p.code]}</strong>
-                            </span>
-                          ))}
+                          {sub.candidateBreakdown && sub.candidateBreakdown.length > 0
+                            ? sub.candidateBreakdown.map((entry) => {
+                                const upper = entry.partyCode.trim().toUpperCase();
+                                const isFixed =
+                                  upper === 'APC' ||
+                                  upper === 'PDP' ||
+                                  upper === 'ADC' ||
+                                  upper === 'OTHERS';
+                                return (
+                                  <span
+                                    key={`${entry.candidateId}_${upper}`}
+                                    className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] text-slate-800 tabular-nums"
+                                  >
+                                    {isFixed ? (
+                                      <PartyLogo
+                                        partyCode={upper as PartyCode}
+                                        partyConfig={partyConfigs[upper as PartyCode]}
+                                        size="xs"
+                                      />
+                                    ) : null}
+                                    <span>{upper}:</span>
+                                    <strong>{Number(entry.votes ?? 0)}</strong>
+                                  </span>
+                                );
+                              })
+                            : FIXED_PARTIES.map((p) => (
+                                <span
+                                  key={p.code}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] text-slate-800 tabular-nums"
+                                >
+                                  <PartyLogo
+                                    partyCode={p.code}
+                                    partyConfig={partyConfigs[p.code]}
+                                    size="xs"
+                                  />
+                                  <span>{p.code}:</span>
+                                  <strong>{scores[p.code]}</strong>
+                                </span>
+                              ))}
                         </div>
                       </td>
                       <td className="px-4 py-3 text-right font-mono text-xs text-slate-800 tabular-nums">
@@ -409,9 +478,14 @@ export function VerificationCenterPage({
           <div className="max-h-[90vh] w-full max-w-4xl overflow-y-auto fdmis-surface p-4 sm:p-5">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div>
-                <h3 className="font-display text-base font-semibold text-slate-900">
-                  Side-by-Side Verification · {reviewTarget.puCode}
-                </h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="font-display text-base font-semibold text-slate-900">
+                    Side-by-Side Verification · {reviewTarget.puCode}
+                  </h3>
+                  <span className="rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[10px] font-bold text-[#06452F]">
+                    {getElectionCategoryLabel(reviewTarget.electionCategory)}
+                  </span>
+                </div>
                 <p className="text-xs text-slate-500">
                   {reviewTarget.puName} ({reviewTarget.wardName} ·{' '}
                   {LGA_DEFINITIONS[reviewTarget.lgaId]?.displayName}) · Submitted by{' '}
@@ -513,10 +587,18 @@ export function VerificationCenterPage({
                   </p>
                   <div className="grid grid-cols-2 gap-1.5 text-[11px]">
                     {[
-                      { k: 'apc', label: `APC: ${Number(reviewTarget.apcVotes ?? 0).toLocaleString()}` },
-                      { k: 'pdp', label: `PDP: ${Number(reviewTarget.pdpVotes ?? 0).toLocaleString()}` },
-                      { k: 'adc', label: `ADC: ${Number(reviewTarget.adcVotes ?? 0).toLocaleString()}` },
-                      { k: 'oth', label: `OTHERS: ${Number(reviewTarget.othersVotes ?? 0).toLocaleString()}` },
+                      ...(reviewTarget.candidateBreakdown &&
+                      reviewTarget.candidateBreakdown.length > 0
+                        ? reviewTarget.candidateBreakdown.map((b) => ({
+                            k: `cand_${b.candidateId}`,
+                            label: `${b.partyCode}: ${Number(b.votes ?? 0).toLocaleString()}`,
+                          }))
+                        : [
+                            { k: 'apc', label: `APC: ${Number(reviewTarget.apcVotes ?? 0).toLocaleString()}` },
+                            { k: 'pdp', label: `PDP: ${Number(reviewTarget.pdpVotes ?? 0).toLocaleString()}` },
+                            { k: 'adc', label: `ADC: ${Number(reviewTarget.adcVotes ?? 0).toLocaleString()}` },
+                            { k: 'oth', label: `OTHERS: ${Number(reviewTarget.othersVotes ?? 0).toLocaleString()}` },
+                          ]),
                       { k: 'val', label: `Valid: ${reviewTarget.validVotes.toLocaleString()}` },
                       { k: 'rej', label: `Rejected: ${reviewTarget.rejectedVotes.toLocaleString()}` },
                       { k: 'tot', label: `Total Cast: ${reviewTarget.totalVotesCast.toLocaleString()}` },
@@ -557,7 +639,11 @@ export function VerificationCenterPage({
                           <p className="font-mono font-semibold text-slate-800">
                             {h.action} · {formatFirestoreTime(h.createdAt)}
                           </p>
-                          {typeof h.apcVotes === 'number' ? (
+                          {h.candidateBreakdown && h.candidateBreakdown.length > 0 ? (
+                            <p className="font-mono font-medium text-slate-700 tabular-nums">
+                              {h.candidateBreakdown.map((b) => `${b.partyCode} ${b.votes}`).join(' | ')}
+                            </p>
+                          ) : typeof h.apcVotes === 'number' ? (
                             <p className="font-mono font-medium text-slate-700 tabular-nums">
                               APC {h.apcVotes} | PDP {h.pdpVotes ?? 0} | ADC {h.adcVotes ?? 0} | OTH{' '}
                               {h.othersVotes ?? 0}
@@ -579,42 +665,83 @@ export function VerificationCenterPage({
               {/* Right: Figures & Decision Form */}
               <form onSubmit={handleReviewSubmit} className="space-y-4">
                 <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                  Party Scores &amp; Voter Verification
+                  Candidate / Party Scores &amp; Voter Verification
                 </p>
 
-                {/* 4 Fixed Party Votes */}
+                {/* Candidate or 4 Fixed Party Votes */}
                 <div className="grid grid-cols-2 gap-2.5 text-xs">
-                  {FIXED_PARTIES.map((p) => {
-                    const voteCount =
-                      p.code === 'APC'
-                        ? Number(reviewTarget.apcVotes ?? 0)
-                        : p.code === 'PDP'
-                          ? Number(reviewTarget.pdpVotes ?? 0)
-                          : p.code === 'ADC'
-                            ? Number(reviewTarget.adcVotes ?? 0)
-                            : Number(reviewTarget.othersVotes ?? 0);
-                    return (
-                      <div
-                        key={p.code}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5"
-                      >
-                        <div className="flex min-w-0 items-center gap-2">
-                          <PartyLogo
-                            partyCode={p.code}
-                            partyConfig={partyConfigs[p.code]}
-                            size="sm"
-                          />
-                          <div className="min-w-0">
-                            <p className="font-mono font-bold text-slate-900">{p.code}</p>
-                            <p className="truncate text-[10px] text-slate-500">{p.name}</p>
+                  {reviewTarget.candidateBreakdown && reviewTarget.candidateBreakdown.length > 0
+                    ? reviewTarget.candidateBreakdown.map((entry) => {
+                        const upperCode = entry.partyCode.trim().toUpperCase();
+                        const isFixed =
+                          upperCode === 'APC' ||
+                          upperCode === 'PDP' ||
+                          upperCode === 'ADC' ||
+                          upperCode === 'OTHERS';
+                        const visual = getPartyVisualTheme(upperCode);
+                        return (
+                          <div
+                            key={`${entry.candidateId}_${upperCode}`}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5"
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              {isFixed ? (
+                                <PartyLogo
+                                  partyCode={upperCode as PartyCode}
+                                  partyConfig={partyConfigs[upperCode as PartyCode]}
+                                  size="sm"
+                                />
+                              ) : (
+                                <span
+                                  className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-bold ${visual.badgeClass}`}
+                                >
+                                  {upperCode}
+                                </span>
+                              )}
+                              <div className="min-w-0">
+                                <p className="font-mono font-bold text-slate-900">{upperCode}</p>
+                                <p className="truncate text-[10px] text-slate-500">
+                                  {entry.candidateName || entry.partyName}
+                                </p>
+                              </div>
+                            </div>
+                            <span className="font-mono text-base font-bold text-slate-900 tabular-nums">
+                              {Number(entry.votes ?? 0).toLocaleString()}
+                            </span>
                           </div>
-                        </div>
-                        <span className="font-mono text-base font-bold text-slate-900 tabular-nums">
-                          {voteCount.toLocaleString()}
-                        </span>
-                      </div>
-                    );
-                  })}
+                        );
+                      })
+                    : FIXED_PARTIES.map((p) => {
+                        const voteCount =
+                          p.code === 'APC'
+                            ? Number(reviewTarget.apcVotes ?? 0)
+                            : p.code === 'PDP'
+                              ? Number(reviewTarget.pdpVotes ?? 0)
+                              : p.code === 'ADC'
+                                ? Number(reviewTarget.adcVotes ?? 0)
+                                : Number(reviewTarget.othersVotes ?? 0);
+                        return (
+                          <div
+                            key={p.code}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5"
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <PartyLogo
+                                partyCode={p.code}
+                                partyConfig={partyConfigs[p.code]}
+                                size="sm"
+                              />
+                              <div className="min-w-0">
+                                <p className="font-mono font-bold text-slate-900">{p.code}</p>
+                                <p className="truncate text-[10px] text-slate-500">{p.name}</p>
+                              </div>
+                            </div>
+                            <span className="font-mono text-base font-bold text-slate-900 tabular-nums">
+                              {voteCount.toLocaleString()}
+                            </span>
+                          </div>
+                        );
+                      })}
                 </div>
 
                 {/* Voter Figures */}

@@ -29,9 +29,13 @@ import {
   canManageSettings,
   canManageUsers,
   canViewAuditLogs,
+  getElectionCategoryLabel,
   isValidWhatsAppInviteUrl,
+  resolveElectionCategoryStates,
   type AuditLog,
   type DirectoryImportSummary,
+  type ElectionCategoryKey,
+  type ElectionCategoryStates,
   type GlobalSettings,
   type LgaId,
   type LocationCatalogLga,
@@ -1423,7 +1427,7 @@ export async function updateGlobalSettings(
     | 'whatsappGroupName'
     | 'whatsappGroupUrl'
     | 'whatsappGroupEnabled'
-  >
+  > & { electionCategoryStates?: ElectionCategoryStates }
 ): Promise<void> {
   const uid = requireAuthUid();
   if (!canManageSettings(actor.role)) {
@@ -1453,21 +1457,38 @@ export async function updateGlobalSettings(
     throw new Error('Provide a valid WhatsApp group invite URL or disable the group link.');
   }
 
+  const payload: Record<string, unknown> = {
+    inactivityTimeoutMinutes: timeout,
+    offlineSessionMaxDays: offlineDays,
+    mfaPrepared: updates.mfaPrepared,
+    publicSummaryEnabled: updates.publicSummaryEnabled,
+    smsFallbackConfigured: updates.smsFallbackConfigured,
+    whatsappConfigured: updates.whatsappConfigured,
+    emailConfigured: updates.emailConfigured,
+    whatsappGroupName: cleanGroupName,
+    whatsappGroupUrl: cleanGroupUrl,
+    whatsappGroupEnabled: groupEnabled,
+    updatedByUid: uid,
+    updatedAt: serverTimestamp(),
+  };
+
+  if (updates.electionCategoryStates) {
+    payload.electionCategoryStates = {
+      PRESIDENTIAL:
+        updates.electionCategoryStates.PRESIDENTIAL === 'CLOSED' ? 'CLOSED' : 'OPEN',
+      SENATORIAL:
+        updates.electionCategoryStates.SENATORIAL === 'CLOSED' ? 'CLOSED' : 'OPEN',
+      HOUSE_OF_REPS:
+        updates.electionCategoryStates.HOUSE_OF_REPS === 'CLOSED' ? 'CLOSED' : 'OPEN',
+      GOVERNORSHIP:
+        updates.electionCategoryStates.GOVERNORSHIP === 'CLOSED' ? 'CLOSED' : 'OPEN',
+      STATE_ASSEMBLY:
+        updates.electionCategoryStates.STATE_ASSEMBLY === 'CLOSED' ? 'CLOSED' : 'OPEN',
+    };
+  }
+
   try {
-    await updateDoc(doc(db, 'system_settings', 'global'), {
-      inactivityTimeoutMinutes: timeout,
-      offlineSessionMaxDays: offlineDays,
-      mfaPrepared: updates.mfaPrepared,
-      publicSummaryEnabled: updates.publicSummaryEnabled,
-      smsFallbackConfigured: updates.smsFallbackConfigured,
-      whatsappConfigured: updates.whatsappConfigured,
-      emailConfigured: updates.emailConfigured,
-      whatsappGroupName: cleanGroupName,
-      whatsappGroupUrl: cleanGroupUrl,
-      whatsappGroupEnabled: groupEnabled,
-      updatedByUid: uid,
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(doc(db, 'system_settings', 'global'), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, 'system_settings/global');
   }
@@ -1479,6 +1500,44 @@ export async function updateGlobalSettings(
     'global',
     `Updated inactivityTimeoutMinutes=${timeout}, offlineSessionMaxDays=${offlineDays}, mfaPrepared=${updates.mfaPrepared}, publicSummaryEnabled=${updates.publicSummaryEnabled}, whatsappGroupEnabled=${groupEnabled}, whatsappGroupName=${cleanGroupName}.`
   );
+}
+
+export async function updateElectionCategoryStates(
+  actor: UserAccount,
+  currentSettings: GlobalSettings | null,
+  changedCategory: ElectionCategoryKey,
+  nextState: 'OPEN' | 'CLOSED'
+): Promise<ElectionCategoryStates> {
+  const uid = requireAuthUid();
+  if (!canManageSettings(actor.role)) {
+    throw new Error('Only Full Control Admin can open or close election categories.');
+  }
+
+  const resolved = resolveElectionCategoryStates(currentSettings);
+  const updatedStates: ElectionCategoryStates = {
+    ...resolved,
+    [changedCategory]: nextState,
+  };
+
+  try {
+    await updateDoc(doc(db, 'system_settings', 'global'), {
+      electionCategoryStates: updatedStates,
+      updatedByUid: uid,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, 'system_settings/global');
+  }
+
+  await writeAuditLog(
+    actor,
+    nextState === 'CLOSED' ? 'ELECTION_CATEGORY_CLOSED' : 'ELECTION_CATEGORY_OPENED',
+    'system_settings',
+    changedCategory,
+    `Globally set ${getElectionCategoryLabel(changedCategory)} (${changedCategory}) submission window to ${nextState}.`
+  );
+
+  return updatedStates;
 }
 
 // ---------- PUBLIC DYNAMIC LOCATION CATALOG (FOR REGISTRATION & APK SYNC) ----------

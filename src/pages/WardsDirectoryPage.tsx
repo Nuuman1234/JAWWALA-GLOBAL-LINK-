@@ -5,14 +5,20 @@ import { PartyLogo } from '../components/PartyLogo';
 import { ResultBarChart } from '../components/ResultBarChart';
 import {
   AccountStatus,
+  ELECTION_CATEGORY_META,
+  ELECTION_STAGES,
   LGA_DEFINITIONS,
   MIN_OPERATIONS_OFFICERS_PER_WARD,
   UserRole,
   VerificationStatus,
   getAuthorizedLgas,
+  getElectionCategoryLabel,
   isIncidentActive,
   isPuReporting,
+  normalizeElectionCategory,
   type ApprovedPuResult,
+  type ElectionCandidate,
+  type ElectionCategoryKey,
   type IncidentReport,
   type LgaId,
   type PartyCode,
@@ -37,6 +43,7 @@ interface WardsDirectoryPageProps {
   incidents?: IncidentReport[];
   results?: ResultSubmission[];
   approvedPuResults?: ApprovedPuResult[];
+  electionCandidates?: ElectionCandidate[];
   partyConfigs?: Partial<Record<PartyCode, PartyConfig | null>>;
   loading: boolean;
 }
@@ -49,11 +56,13 @@ export function WardsDirectoryPage({
   incidents = [],
   results = [],
   approvedPuResults = [],
+  electionCandidates = [],
   partyConfigs = {},
   loading,
 }: WardsDirectoryPageProps) {
   const authorizedLgas = getAuthorizedLgas(user);
   const [lgaFilter, setLgaFilter] = useState<'all' | LgaId>('all');
+  const [selectedCategory, setSelectedCategory] = useState<ElectionCategoryKey>('HOUSE_OF_REPS');
   const [search, setSearch] = useState('');
   const [showAddModal, setShowAddModal] = useState(false);
   const [assigningWard, setAssigningWard] = useState<Ward | null>(null);
@@ -69,9 +78,17 @@ export function WardsDirectoryPage({
 
   const isFullAdmin = user.role === UserRole.FULL_CONTROL_ADMIN;
 
+  const categoryCandidates = useMemo(
+    () =>
+      electionCandidates.filter(
+        (c) => c.electionCategory === selectedCategory && c.isActive !== false
+      ),
+    [electionCandidates, selectedCategory]
+  );
+
   const canonicalApproved = useMemo(
-    () => getCanonicalApprovedPuResults(approvedPuResults, results),
-    [approvedPuResults, results]
+    () => getCanonicalApprovedPuResults(approvedPuResults, results, selectedCategory),
+    [approvedPuResults, results, selectedCategory]
   );
 
   const opsCoverageByWard = useMemo(() => {
@@ -166,21 +183,45 @@ export function WardsDirectoryPage({
 
   const chartWardSummary = useMemo(() => {
     if (!chartWard) return null;
-    return buildWardSummary(chartWard, canonicalApproved, pollingUnits, results);
-  }, [chartWard, canonicalApproved, pollingUnits, results]);
+    return buildWardSummary(
+      chartWard,
+      canonicalApproved,
+      pollingUnits,
+      results,
+      selectedCategory,
+      categoryCandidates
+    );
+  }, [chartWard, canonicalApproved, pollingUnits, results, selectedCategory, categoryCandidates]);
 
   return (
     <div className="space-y-3.5 sm:space-y-4">
       {/* Toolbar */}
       <div className="flex flex-col gap-3 fdmis-surface p-3 sm:p-3.5 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex flex-1 flex-col gap-3 sm:flex-row sm:items-center">
+        <div className="flex flex-1 flex-wrap items-center gap-2.5">
           <input
             type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search ward name, code, or coordinator..."
-            className="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#06452F] focus:outline-none sm:max-w-xs"
+            className="min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#06452F] focus:outline-none sm:max-w-xs"
           />
+
+          <select
+            aria-label="Select Election Category"
+            value={selectedCategory}
+            onChange={(e) => setSelectedCategory(e.target.value as ElectionCategoryKey)}
+            className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-[#102B3F] focus:border-[#06452F] focus:outline-none"
+          >
+            {ELECTION_STAGES.map((stage) => (
+              <optgroup key={stage.key} label={`${stage.shortLabel}: ${stage.label}`}>
+                {stage.categories.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {ELECTION_CATEGORY_META[cat].label}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+          </select>
 
           {authorizedLgas.length > 1 ? (
             <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1">
@@ -189,7 +230,7 @@ export function WardsDirectoryPage({
                   key={opt}
                   type="button"
                   onClick={() => setLgaFilter(opt)}
-                  className={`min-h-[36px] rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                  className={`min-h-[34px] rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
                     lgaFilter === opt
                       ? 'bg-white text-slate-900 shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
@@ -206,7 +247,7 @@ export function WardsDirectoryPage({
           <button
             type="button"
             onClick={() => setShowAddModal(true)}
-            className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-2 rounded-lg bg-[#06452F] px-4 py-2 text-sm font-medium text-white hover:bg-[#043B29] whitespace-nowrap"
+            className="inline-flex min-h-[42px] shrink-0 items-center justify-center gap-2 rounded-lg bg-[#06452F] px-4 py-2 text-sm font-medium text-white hover:bg-[#043B29] whitespace-nowrap"
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
             <span>Add Ward</span>
@@ -264,11 +305,22 @@ export function WardsDirectoryPage({
                   const activeInc = incidents.filter(
                     (i) => i.wardId === ward.id && isIncidentActive(i.status)
                   ).length;
-                  const wardResults = results.filter((r) => r.wardId === ward.id);
+                  const wardResults = results.filter(
+                    (r) =>
+                      r.wardId === ward.id &&
+                      normalizeElectionCategory(r.electionCategory) === selectedCategory
+                  );
                   const verifiedResults = wardResults.filter(
                     (r) => r.verificationStatus === VerificationStatus.VERIFIED
                   ).length;
-                  const wardSummary = buildWardSummary(ward, canonicalApproved, pollingUnits, results);
+                  const wardSummary = buildWardSummary(
+                    ward,
+                    canonicalApproved,
+                    pollingUnits,
+                    results,
+                    selectedCategory,
+                    categoryCandidates
+                  );
 
                   return (
                     <tr key={ward.id} className="hover:bg-slate-50/70">
@@ -301,20 +353,29 @@ export function WardsDirectoryPage({
                       <td className="px-4 py-3.5">
                         {wardSummary.verifiedPuCount > 0 ? (
                           <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono tabular-nums">
-                            {wardSummary.standings.map((st) => (
-                              <span
-                                key={st.code}
-                                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-slate-800"
-                              >
-                                <PartyLogo
-                                  partyCode={st.code}
-                                  partyConfig={partyConfigs[st.code]}
-                                  size="xs"
-                                />
-                                <span>{st.code}:</span>
-                                <strong>{st.votes.toLocaleString()}</strong>
-                              </span>
-                            ))}
+                            {wardSummary.candidateStandings.map((st) => {
+                              const isFixed =
+                                st.partyCode === 'APC' ||
+                                st.partyCode === 'PDP' ||
+                                st.partyCode === 'ADC' ||
+                                st.partyCode === 'OTHERS';
+                              return (
+                                <span
+                                  key={st.candidateId}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-slate-800"
+                                >
+                                  {isFixed ? (
+                                    <PartyLogo
+                                      partyCode={st.partyCode as PartyCode}
+                                      partyConfig={partyConfigs[st.partyCode as PartyCode]}
+                                      size="xs"
+                                    />
+                                  ) : null}
+                                  <span>{st.partyCode}:</span>
+                                  <strong>{st.votes.toLocaleString()}</strong>
+                                </span>
+                              );
+                            })}
                           </div>
                         ) : (
                           <span className="text-xs text-slate-400">No verified votes</span>
@@ -403,7 +464,7 @@ export function WardsDirectoryPage({
               </button>
             </div>
             <ResultBarChart
-              title={`${chartWard.name} Ward Verified Result Summary`}
+              title={`${chartWard.name} Ward · ${getElectionCategoryLabel(selectedCategory)}`}
               subtitle={`Aggregated from ${chartWardSummary.verifiedPuCount} verified PU(s) out of ${chartWardSummary.expectedPuCount} in ward.`}
               summary={chartWardSummary}
               partyConfigs={partyConfigs}

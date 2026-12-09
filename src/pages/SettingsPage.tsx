@@ -5,12 +5,14 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Layers,
   Lock,
   LogOut,
   MessageCircle,
   RotateCcw,
   Settings as SettingsIcon,
   ShieldCheck,
+  Unlock,
   User,
   WifiOff,
   X,
@@ -25,16 +27,24 @@ import {
   subscribeToUserPreferences,
   updateOwnProfile,
 } from '../services/authService';
-import { updateGlobalSettings } from '../services/directoryService';
+import {
+  updateElectionCategoryStates,
+  updateGlobalSettings,
+} from '../services/directoryService';
 import {
   AccountStatus,
   DEFAULT_OFFLINE_SESSION_MAX_DAYS,
   DEFAULT_WHATSAPP_GROUP_NAME,
   DEFAULT_WHATSAPP_GROUP_URL,
+  ELECTION_CATEGORY_META,
+  ELECTION_STAGES,
   LGA_DEFINITIONS,
   UserRole,
   canManageSettings,
+  getElectionCategoryLabel,
+  resolveElectionCategoryStates,
   resolveWhatsAppGroupConfig,
+  type ElectionCategoryKey,
   type GlobalSettings,
   type LgaId,
   type SessionVerificationMode,
@@ -136,6 +146,10 @@ export function SettingsPage({
     settings?.whatsappGroupUrl !== undefined ? settings.whatsappGroupUrl : initialWa.inviteUrl
   );
   const [savingWhatsapp, setSavingWhatsapp] = useState(false);
+
+  // Admin election category open/close governance state
+  const [togglingCategory, setTogglingCategory] = useState<ElectionCategoryKey | null>(null);
+  const categoryStates = resolveElectionCategoryStates(settings);
 
   // Logout confirmation modal state
   const [confirmLogoutOpen, setConfirmLogoutOpen] = useState(false);
@@ -412,6 +426,41 @@ export function SettingsPage({
     } finally {
       setLoggingOut(false);
       setConfirmLogoutOpen(false);
+    }
+  };
+
+  const handleToggleElectionCategory = async (categoryKey: ElectionCategoryKey) => {
+    if (!isOnline || sessionMode === 'offline_trusted') {
+      setFeedback({
+        type: 'err',
+        text: 'Online connection required to open or close election categories globally.',
+      });
+      return;
+    }
+    const currentState = categoryStates[categoryKey];
+    const nextState: 'OPEN' | 'CLOSED' = currentState === 'CLOSED' ? 'OPEN' : 'CLOSED';
+    setTogglingCategory(categoryKey);
+    setFeedback(null);
+    try {
+      await updateElectionCategoryStates(user, settings, categoryKey, nextState);
+      setFeedback({
+        type: 'ok',
+        text: `${getElectionCategoryLabel(categoryKey)} is now ${nextState} globally.${
+          nextState === 'CLOSED'
+            ? ' New agent submissions are blocked while existing records and collation remain intact.'
+            : ' Authorized polling unit agents may now submit results for this category.'
+        }`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Unable to update election category submission status.',
+      });
+    } finally {
+      setTogglingCategory(null);
     }
   };
 
@@ -945,6 +994,107 @@ export function SettingsPage({
                   }
                 </p>
               </div>
+            </div>
+          </div>
+
+          {/* Election Stages & Category Open/Close Governance */}
+          <div className="fdmis-surface p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2.5">
+                <Layers className="h-5 w-5 text-[#06452F]" aria-hidden="true" />
+                <div>
+                  <h3 className="font-display text-base font-semibold text-slate-900">
+                    Election Stages &amp; Category Access Control
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Open or close each Federal and State election category globally. Closing a
+                    category blocks new field submissions while preserving verification and collation.
+                  </p>
+                </div>
+              </div>
+              <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-mono text-xs font-semibold text-emerald-900">
+                {Object.values(categoryStates).filter((s) => s === 'OPEN').length}/5 Open
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              {ELECTION_STAGES.map((stage) => (
+                <div
+                  key={stage.key}
+                  className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5"
+                >
+                  <p className="text-xs font-bold uppercase tracking-wide text-[#06452F]">
+                    {stage.label}
+                  </p>
+                  <div className="space-y-2">
+                    {stage.categories.map((catKey) => {
+                      const meta = ELECTION_CATEGORY_META[catKey];
+                      const isOpen = categoryStates[catKey] === 'OPEN';
+                      const isBusy = togglingCategory === catKey;
+                      return (
+                        <div
+                          key={catKey}
+                          className="flex flex-col justify-between gap-2.5 rounded-lg border border-slate-200 bg-white p-3 sm:flex-row sm:items-center"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-semibold text-slate-900">
+                                {meta.label}
+                              </span>
+                              <span
+                                className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[10px] font-bold ${
+                                  isOpen
+                                    ? 'border border-emerald-200 bg-emerald-50 text-emerald-800'
+                                    : 'border border-red-200 bg-red-50 text-red-800'
+                                }`}
+                              >
+                                {isOpen ? (
+                                  <Unlock className="h-3 w-3" aria-hidden="true" />
+                                ) : (
+                                  <Lock className="h-3 w-3" aria-hidden="true" />
+                                )}
+                                <span>{isOpen ? 'OPEN' : 'CLOSED'}</span>
+                              </span>
+                            </div>
+                            <p className="mt-0.5 text-[11px] text-slate-500">
+                              {meta.constituencyScopeLabel}
+                            </p>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={
+                              isBusy ||
+                              togglingCategory !== null ||
+                              !isOnline ||
+                              sessionMode === 'offline_trusted'
+                            }
+                            onClick={() => void handleToggleElectionCategory(catKey)}
+                            className={`inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                              isOpen
+                                ? 'border-red-200 bg-red-50 text-red-800 hover:bg-red-100'
+                                : 'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                            }`}
+                          >
+                            {isOpen ? (
+                              <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                            ) : (
+                              <Unlock className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                            <span>
+                              {isBusy
+                                ? 'Updating...'
+                                : isOpen
+                                  ? 'Close Category'
+                                  : 'Open Category'}
+                            </span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
 

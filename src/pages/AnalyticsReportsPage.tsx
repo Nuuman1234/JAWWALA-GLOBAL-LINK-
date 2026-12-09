@@ -19,6 +19,8 @@ import {
 } from 'lucide-react';
 import {
   AUTOMATIC_REPORT_LABELS,
+  ELECTION_CATEGORY_META,
+  ELECTION_STAGES,
   INCIDENT_CATEGORIES,
   LGA_DEFINITIONS,
   UserRole,
@@ -27,6 +29,7 @@ import {
   type AgentCheckIn,
   type ApprovedPuResult,
   type AutomaticReportCategory,
+  type ElectionCategoryKey,
   type GeneratedReportRecord,
   type IncidentReport,
   type LgaId,
@@ -135,6 +138,7 @@ export function AnalyticsReportsPage({
   const [officerUid, setOfficerUid] = useState<'all' | string>('all');
   const [incidentCategory, setIncidentCategory] = useState<'all' | string>('all');
   const [submissionStatus, setSubmissionStatus] = useState<'all' | string>('all');
+  const [electionCategory, setElectionCategory] = useState<'ALL' | ElectionCategoryKey>('ALL');
 
   const [archiving, setArchiving] = useState(false);
   const [generatingPdf, setGeneratingPdf] = useState(false);
@@ -166,6 +170,7 @@ export function AnalyticsReportsPage({
       category,
       incidentCategory,
       submissionStatus,
+      electionCategory,
     }),
     [
       startDateIso,
@@ -177,6 +182,7 @@ export function AnalyticsReportsPage({
       category,
       incidentCategory,
       submissionStatus,
+      electionCategory,
     ]
   );
 
@@ -676,6 +682,30 @@ export function AnalyticsReportsPage({
                 <option key={st} value={st}>
                   {st.replace(/_/g, ' ')}
                 </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+              Election Category
+            </label>
+            <select
+              value={electionCategory}
+              onChange={(e) =>
+                setElectionCategory(e.target.value as 'ALL' | ElectionCategoryKey)
+              }
+              className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 focus:border-[#06452F] focus:outline-none"
+            >
+              <option value="ALL">All Election Categories</option>
+              {ELECTION_STAGES.map((stage) => (
+                <optgroup key={stage.key} label={`${stage.shortLabel}: ${stage.label}`}>
+                  {stage.categories.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {ELECTION_CATEGORY_META[cat].label}
+                    </option>
+                  ))}
+                </optgroup>
               ))}
             </select>
           </div>

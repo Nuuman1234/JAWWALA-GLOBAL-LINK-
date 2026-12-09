@@ -102,6 +102,7 @@ import {
   observeTimelineEvents,
   syncSingleQueuedItem,
 } from './services/operationsService';
+import { observeElectionCandidates } from './services/candidateService';
 import {
   hasConfiguredPartyLogo,
   observePartyConfigs,
@@ -120,6 +121,7 @@ import {
   type ApprovedPuResult,
   type AuditLog,
   type DeletionTombstone,
+  type ElectionCandidate,
   type EmergencyContact,
   type EmergencyReport,
   type EscalationRule,
@@ -186,6 +188,7 @@ export default function App() {
   const [settings, setSettings] = useState<GlobalSettings | null>(null);
   const [partyConfigs, setPartyConfigs] =
     useState<Record<PartyCode, PartyConfig | null>>(EMPTY_PARTY_CONFIGS);
+  const [electionCandidates, setElectionCandidates] = useState<ElectionCandidate[]>([]);
   const [wards, setWards] = useState<Ward[]>([]);
   const [pollingUnits, setPollingUnits] = useState<PollingUnit[]>([]);
   const [puAssignments, setPuAssignments] = useState<PuAssignment[]>([]);
@@ -286,6 +289,7 @@ export default function App() {
     setNeedsBootstrap(false);
     setNeedsRegistration(false);
     setPartyConfigs(EMPTY_PARTY_CONFIGS);
+    setElectionCandidates([]);
     setWards([]);
     setPollingUnits([]);
     setPuAssignments([]);
@@ -530,6 +534,7 @@ export default function App() {
   useEffect(() => {
     if (!authReady || !hasAuthenticatedSession || !account || !activeAuthorized) {
       setPartyConfigs(EMPTY_PARTY_CONFIGS);
+      setElectionCandidates([]);
       setWards([]);
       setPollingUnits([]);
       setPuAssignments([]);
@@ -599,6 +604,7 @@ export default function App() {
         cReports,
         cEmgReports,
         cEscRules,
+        cCandidates,
       ] = await Promise.all([
         getDeletedTombstones(),
         loadCollectionSnapshot<Record<PartyCode, PartyConfig | null>>(uid, 'partyConfigs'),
@@ -623,10 +629,12 @@ export default function App() {
         loadCollectionSnapshot<GeneratedReportRecord[]>(uid, 'generatedReports'),
         loadCollectionSnapshot<EmergencyReport[]>(uid, 'emergencyReports'),
         loadCollectionSnapshot<EscalationRule[]>(uid, 'escalationRules'),
+        loadCollectionSnapshot<ElectionCandidate[]>(uid, 'electionCandidates'),
       ]);
 
       if (cancelled) return;
       if (!liveLoaded.has('partyConfigs') && cParty) setPartyConfigs(cParty);
+      if (!liveLoaded.has('electionCandidates') && cCandidates) setElectionCandidates(cCandidates);
       if (!liveLoaded.has('wards') && cWards) setWards(cWards);
       if (!liveLoaded.has('pollingUnits') && cPus) setPollingUnits(cPus);
       if (!liveLoaded.has('puAssignments') && cAssign) setPuAssignments(cAssign);
@@ -702,6 +710,16 @@ export default function App() {
             void resolvePartyLogoDisplayUrl(cfg);
           }
         });
+        markSynced();
+      },
+      handleSubError
+    );
+
+    const unsubCandidates = observeElectionCandidates(
+      (items) => {
+        liveLoaded.add('electionCandidates');
+        setElectionCandidates(items);
+        void saveCollectionSnapshot(account.uid, 'electionCandidates', items);
         markSynced();
       },
       handleSubError
@@ -985,6 +1003,7 @@ export default function App() {
     return () => {
       cancelled = true;
       unsubPartyConfigs();
+      unsubCandidates();
       unsubWards();
       unsubPus();
       unsubPuAssignments();
@@ -1178,17 +1197,23 @@ export default function App() {
       isFlushingRef.current = true;
       try {
         if (pollingUnits.length > 0) {
-          await flushOfflineQueue(account, pollingUnits, results, { force });
+          await flushOfflineQueue(account, pollingUnits, results, {
+            force,
+            globalSettings: settings,
+          });
         } else {
           for (const item of eligible) {
-            await syncSingleQueuedItem(account, item, pollingUnits, results, { force });
+            await syncSingleQueuedItem(account, item, pollingUnits, results, {
+              force,
+              globalSettings: settings,
+            });
           }
         }
       } finally {
         isFlushingRef.current = false;
       }
     },
-    [isOnline, account, activeAuthorized, queuedItems, pollingUnits, results]
+    [isOnline, account, activeAuthorized, queuedItems, pollingUnits, results, settings]
   );
 
   // Trigger server session revalidation + full queue sync when connectivity returns (offline -> online)
@@ -1336,13 +1361,16 @@ export default function App() {
       if (!account || !isOnline || syncingNow) return;
       setSyncingNow(true);
       try {
-        await syncSingleQueuedItem(account, item, pollingUnits, results, { force });
+        await syncSingleQueuedItem(account, item, pollingUnits, results, {
+          force,
+          globalSettings: settings,
+        });
         setLastUpdatedAt(new Date());
       } finally {
         setSyncingNow(false);
       }
     },
-    [account, isOnline, syncingNow, pollingUnits, results]
+    [account, isOnline, syncingNow, pollingUnits, results, settings]
   );
 
   const handleRefreshQueue = useCallback(async () => {
@@ -1575,6 +1603,7 @@ export default function App() {
             approvedPuResults={approvedPuResults}
             aggregatedResults={aggregatedResults}
             partyConfigs={partyConfigs}
+            electionCandidates={electionCandidates}
             emergencyContacts={emergencyContacts}
             settings={settings}
             loadingData={loadingData}
@@ -1636,6 +1665,8 @@ export default function App() {
             results={results}
             approvedPuResults={approvedPuResults}
             partyConfigs={partyConfigs}
+            electionCandidates={electionCandidates}
+            settings={settings}
             queuedItems={queuedItems}
             isOnline={isOnline}
             onRetrySync={() => void handleManualSync()}
@@ -1650,6 +1681,7 @@ export default function App() {
             user={account}
             results={results}
             partyConfigs={partyConfigs}
+            electionCandidates={electionCandidates}
           />
         </div>
       ) : null}
@@ -1692,6 +1724,7 @@ export default function App() {
             results={results}
             approvedPuResults={approvedPuResults}
             partyConfigs={partyConfigs}
+            electionCandidates={electionCandidates}
             loading={loadingData}
           />
         </div>
@@ -1715,6 +1748,7 @@ export default function App() {
           <PartyManagementPage
             user={account}
             partyConfigs={partyConfigs}
+            electionCandidates={electionCandidates}
             onPartyConfigsRefreshed={(configs) => {
               setPartyConfigs(configs);
               void saveCollectionSnapshot(account.uid, 'partyConfigs', configs);
@@ -1736,6 +1770,7 @@ export default function App() {
             results={results}
             approvedPuResults={approvedPuResults}
             partyConfigs={partyConfigs}
+            electionCandidates={electionCandidates}
             tasks={operationalTasks}
             notes={mergedNotes}
             generatedReports={generatedReports}
@@ -1786,6 +1821,7 @@ export default function App() {
             publicResults={publicResults}
             settings={settings}
             partyConfigs={partyConfigs}
+            electionCandidates={electionCandidates}
           />
         </div>
       ) : null}

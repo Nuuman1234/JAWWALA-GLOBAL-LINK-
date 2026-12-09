@@ -4,37 +4,60 @@ import { EmptyState } from '../components/EmptyState';
 import { PartyLogo } from '../components/PartyLogo';
 import { ResultBarChart } from '../components/ResultBarChart';
 import {
+  ELECTION_CATEGORY_META,
+  ELECTION_STAGES,
   FIXED_PARTIES,
   LGA_DEFINITIONS,
   TOTAL_EXPECTED_POLLING_UNITS,
   formatFirestoreTime,
+  getElectionCategoryLabel,
+  normalizeElectionCategory,
+  type ApprovedPuResult,
+  type ElectionCandidate,
+  type ElectionCategoryKey,
   type GlobalSettings,
   type LgaId,
   type PartyCode,
   type PartyConfig,
   type PublicVerifiedResult,
 } from '../types/fdmis';
-import { buildPartyStandings, type VoteTotalsSummary } from '../utils/aggregationEngine';
+import {
+  buildCandidateStandings,
+  buildPartyStandings,
+  type VoteTotalsSummary,
+} from '../utils/aggregationEngine';
 
 interface PublicPortalPageProps {
   publicResults: PublicVerifiedResult[];
   settings: GlobalSettings | null;
   partyConfigs: Record<PartyCode, PartyConfig | null>;
+  electionCandidates?: ElectionCandidate[];
 }
 
 export function PublicPortalPage({
   publicResults,
   settings,
   partyConfigs,
+  electionCandidates = [],
 }: PublicPortalPageProps) {
   const [lgaFilter, setLgaFilter] = useState<'all' | LgaId>('all');
+  const [selectedCategory, setSelectedCategory] = useState<ElectionCategoryKey>('HOUSE_OF_REPS');
   const [search, setSearch] = useState('');
 
   const enabled = settings?.publicSummaryEnabled ?? false;
 
+  const categoryCandidates = useMemo(
+    () =>
+      electionCandidates.filter(
+        (c) => c.electionCategory === selectedCategory && c.isActive !== false
+      ),
+    [electionCandidates, selectedCategory]
+  );
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return publicResults.filter((r) => {
+      if (normalizeElectionCategory(r.electionCategory) !== selectedCategory) return false;
       if (lgaFilter !== 'all' && r.lgaId !== lgaFilter) return false;
       if (!q) return true;
       return (
@@ -43,7 +66,7 @@ export function PublicPortalPage({
         r.wardName.toLowerCase().includes(q)
       );
     });
-  }, [publicResults, lgaFilter, search]);
+  }, [publicResults, selectedCategory, lgaFilter, search]);
 
   const summary: VoteTotalsSummary = useMemo(() => {
     const totals = filtered.reduce(
@@ -76,6 +99,35 @@ export function PublicPortalPage({
         ? TOTAL_EXPECTED_POLLING_UNITS
         : LGA_DEFINITIONS[lgaFilter].expectedPollingUnits;
 
+    const approvedLikeRecords: ApprovedPuResult[] = filtered.map((r) => ({
+      id: r.id,
+      puId: r.puId || r.id,
+      puCode: r.puCode,
+      puName: r.puName,
+      lgaId: r.lgaId,
+      wardId: r.wardName,
+      wardName: r.wardName,
+      electionCategory: normalizeElectionCategory(r.electionCategory),
+      sourceSubmissionId: r.id,
+      submittedByUid: '',
+      submittedByName: '',
+      approvedByUid: '',
+      approvedByName: '',
+      apcVotes: Number(r.apcVotes ?? 0),
+      pdpVotes: Number(r.pdpVotes ?? 0),
+      adcVotes: Number(r.adcVotes ?? 0),
+      othersVotes: Number(r.othersVotes ?? 0),
+      candidateVotes: r.candidateVotes,
+      candidateBreakdown: r.candidateBreakdown,
+      registeredVoters: r.registeredVoters,
+      accreditedVoters: r.accreditedVoters,
+      validVotes: r.validVotes,
+      rejectedVotes: r.rejectedVotes,
+      totalVotesCast: r.totalVotesCast,
+      approvedAt: r.verifiedAt,
+      updatedAt: r.verifiedAt,
+    }));
+
     return {
       verifiedPuCount: filtered.length,
       expectedPuCount,
@@ -88,8 +140,15 @@ export function PublicPortalPage({
         othersVotes: totals.othersVotes,
         validVotes: totals.validVotes,
       }),
+      candidateStandings: buildCandidateStandings(approvedLikeRecords, categoryCandidates, {
+        apcVotes: totals.apcVotes,
+        pdpVotes: totals.pdpVotes,
+        adcVotes: totals.adcVotes,
+        othersVotes: totals.othersVotes,
+        validVotes: totals.validVotes,
+      }),
     };
-  }, [filtered, lgaFilter]);
+  }, [filtered, lgaFilter, categoryCandidates]);
 
   return (
     <div className="space-y-3.5 sm:space-y-4">
@@ -173,13 +232,29 @@ export function PublicPortalPage({
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search PU code, name, or ward..."
-                className="min-h-[44px] w-full rounded-lg border border-slate-300 px-3 text-sm sm:max-w-xs"
+                className="min-h-[42px] w-full rounded-lg border border-slate-300 px-3 text-sm sm:max-w-xs"
               />
+              <select
+                aria-label="Select Election Category"
+                value={selectedCategory}
+                onChange={(e) => setSelectedCategory(e.target.value as ElectionCategoryKey)}
+                className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium"
+              >
+                {ELECTION_STAGES.map((stage) => (
+                  <optgroup key={stage.key} label={`${stage.shortLabel}: ${stage.label}`}>
+                    {stage.categories.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {ELECTION_CATEGORY_META[cat].label}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
               <select
                 aria-label="Filter public results by LGA"
                 value={lgaFilter}
                 onChange={(e) => setLgaFilter(e.target.value as 'all' | LgaId)}
-                className="min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 text-sm"
+                className="min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-sm"
               >
                 <option value="all">All LGAs</option>
                 <option value="funtua">Funtua LGA</option>
@@ -192,17 +267,17 @@ export function PublicPortalPage({
             </span>
           </div>
 
-          {/* Interactive Party Bar Chart */}
+          {/* Interactive Party / Candidate Bar Chart */}
           <ResultBarChart
             title={
               lgaFilter === 'all'
-                ? 'Public Constituency Tally'
-                : `Public Tally — ${LGA_DEFINITIONS[lgaFilter].displayName}`
+                ? `Public Tally · ${getElectionCategoryLabel(selectedCategory)}`
+                : `Public Tally · ${getElectionCategoryLabel(selectedCategory)} — ${LGA_DEFINITIONS[lgaFilter].displayName}`
             }
             subtitle="Aggregated strictly from polling unit totals approved for public display"
             summary={summary}
             partyConfigs={partyConfigs}
-            emptyMessage="No polling unit records match the current filter."
+            emptyMessage="No polling unit records match the selected election category and filter."
           />
 
           {/* Sanitized Table */}
@@ -214,18 +289,31 @@ export function PublicPortalPage({
                     <th className="px-4 py-3">PU Code</th>
                     <th className="px-4 py-3">Polling Unit</th>
                     <th className="px-4 py-3">Ward · LGA</th>
-                    {FIXED_PARTIES.map((party) => (
-                      <th key={party.code} className="px-3 py-3 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center justify-end gap-1.5" title={party.name}>
-                          <PartyLogo
-                            partyCode={party.code}
-                            partyConfig={partyConfigs[party.code]}
-                            size="xs"
-                          />
-                          <span>{party.code}</span>
-                        </div>
-                      </th>
-                    ))}
+                    {categoryCandidates.length > 0
+                      ? categoryCandidates.map((cand) => (
+                          <th
+                            key={cand.id}
+                            className="px-3 py-3 text-right whitespace-nowrap"
+                            title={`${cand.partyName} — ${cand.candidateName}`}
+                          >
+                            {cand.partyCode}
+                          </th>
+                        ))
+                      : FIXED_PARTIES.map((party) => (
+                          <th key={party.code} className="px-3 py-3 text-right whitespace-nowrap">
+                            <div
+                              className="inline-flex items-center justify-end gap-1.5"
+                              title={party.name}
+                            >
+                              <PartyLogo
+                                partyCode={party.code}
+                                partyConfig={partyConfigs[party.code]}
+                                size="xs"
+                              />
+                              <span>{party.code}</span>
+                            </div>
+                          </th>
+                        ))}
                     <th className="px-4 py-3 text-right">Accredited</th>
                     <th className="px-4 py-3 text-right">Valid</th>
                     <th className="px-4 py-3 text-right">Rejected</th>
@@ -234,46 +322,89 @@ export function PublicPortalPage({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filtered.map((item) => (
-                    <tr key={item.id} className="hover:bg-slate-50/70">
-                      <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-900 whitespace-nowrap">
-                        {item.puCode}
-                      </td>
-                      <td className="px-4 py-3 text-xs font-medium text-slate-900">
-                        {item.puName}
-                      </td>
-                      <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
-                        {item.wardName} · {LGA_DEFINITIONS[item.lgaId]?.shortName}
-                      </td>
-                      <td className="px-3 py-3 text-right font-mono text-xs tabular-nums">
-                        {(item.apcVotes ?? 0).toLocaleString()}
-                      </td>
-                      <td className="px-3 py-3 text-right font-mono text-xs tabular-nums">
-                        {(item.pdpVotes ?? 0).toLocaleString()}
-                      </td>
-                      <td className="px-3 py-3 text-right font-mono text-xs tabular-nums">
-                        {(item.adcVotes ?? 0).toLocaleString()}
-                      </td>
-                      <td className="px-3 py-3 text-right font-mono text-xs tabular-nums">
-                        {(item.othersVotes ?? 0).toLocaleString()}
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono text-xs tabular-nums">
-                        {item.accreditedVoters.toLocaleString()}
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono text-xs tabular-nums">
-                        {item.validVotes.toLocaleString()}
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono text-xs tabular-nums">
-                        {item.rejectedVotes.toLocaleString()}
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono text-xs font-bold text-[#06452F] tabular-nums">
-                        {item.totalVotesCast.toLocaleString()}
-                      </td>
-                      <td className="px-4 py-3 font-mono text-xs text-slate-500 whitespace-nowrap">
-                        {formatFirestoreTime(item.verifiedAt)}
+                  {filtered.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={
+                          8 + (categoryCandidates.length > 0 ? categoryCandidates.length : 4)
+                        }
+                        className="px-4 py-8 text-center text-xs text-slate-500"
+                      >
+                        No publicly approved results match {getElectionCategoryLabel(selectedCategory)} in the current filter.
                       </td>
                     </tr>
-                  ))}
+                  ) : (
+                    filtered.map((item) => (
+                      <tr key={item.id} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-900 whitespace-nowrap">
+                          {item.puCode}
+                        </td>
+                        <td className="px-4 py-3 text-xs font-medium text-slate-900">
+                          {item.puName}
+                        </td>
+                        <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
+                          {item.wardName} · {LGA_DEFINITIONS[item.lgaId]?.shortName}
+                        </td>
+                        {categoryCandidates.length > 0 ? (
+                          categoryCandidates.map((cand) => {
+                            const breakdownMatch = item.candidateBreakdown?.find(
+                              (b) =>
+                                b.candidateId === cand.id ||
+                                b.partyCode.toUpperCase() === cand.partyCode.toUpperCase()
+                            );
+                            const voteVal =
+                              breakdownMatch?.votes ??
+                              item.candidateVotes?.[cand.id] ??
+                              (cand.partyCode === 'APC'
+                                ? item.apcVotes
+                                : cand.partyCode === 'PDP'
+                                  ? item.pdpVotes
+                                  : cand.partyCode === 'ADC'
+                                    ? item.adcVotes
+                                    : 0);
+                            return (
+                              <td
+                                key={cand.id}
+                                className="px-3 py-3 text-right font-mono text-xs tabular-nums"
+                              >
+                                {Number(voteVal ?? 0).toLocaleString()}
+                              </td>
+                            );
+                          })
+                        ) : (
+                          <>
+                            <td className="px-3 py-3 text-right font-mono text-xs tabular-nums">
+                              {(item.apcVotes ?? 0).toLocaleString()}
+                            </td>
+                            <td className="px-3 py-3 text-right font-mono text-xs tabular-nums">
+                              {(item.pdpVotes ?? 0).toLocaleString()}
+                            </td>
+                            <td className="px-3 py-3 text-right font-mono text-xs tabular-nums">
+                              {(item.adcVotes ?? 0).toLocaleString()}
+                            </td>
+                            <td className="px-3 py-3 text-right font-mono text-xs tabular-nums">
+                              {(item.othersVotes ?? 0).toLocaleString()}
+                            </td>
+                          </>
+                        )}
+                        <td className="px-4 py-3 text-right font-mono text-xs tabular-nums">
+                          {item.accreditedVoters.toLocaleString()}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono text-xs tabular-nums">
+                          {item.validVotes.toLocaleString()}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono text-xs tabular-nums">
+                          {item.rejectedVotes.toLocaleString()}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono text-xs font-bold text-[#06452F] tabular-nums">
+                          {item.totalVotesCast.toLocaleString()}
+                        </td>
+                        <td className="px-4 py-3 font-mono text-xs text-slate-500 whitespace-nowrap">
+                          {formatFirestoreTime(item.verifiedAt)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>

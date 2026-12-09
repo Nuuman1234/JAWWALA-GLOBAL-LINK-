@@ -1307,6 +1307,7 @@ const REFERENCE_SNAPSHOT_KEYS = new Set([
   'pollingUnits',
   'puAssignments',
   'partyConfigs',
+  'electionCandidates',
   'emergencyContacts',
   'locationCatalog',
 ]);

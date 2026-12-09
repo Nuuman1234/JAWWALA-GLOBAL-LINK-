@@ -31,9 +31,16 @@ import {
   canCorrectMasterDirectory,
   canReviewIncidents,
   canVerifyResults,
+  getAggregatedResultDocId,
+  getApprovedPuDocId,
+  getElectionCategoryLabel,
+  isElectionCategoryOpen,
+  normalizeElectionCategory,
   type AgentCheckIn,
   type AggregatedResult,
   type ApprovedPuResult,
+  type CandidateVoteBreakdownEntry,
+  type GlobalSettings,
   type IncidentHistoryEntry,
   type IncidentReport,
   type LgaId,
@@ -54,6 +61,8 @@ import {
   applyAggregationDelta,
   computeAggregationDelta,
   computeHaversineDistanceMeters,
+  rollUpCandidateVotesToPartyBuckets,
+  validateCandidateResultFigures,
   validateResultFigures,
 } from '../utils/aggregationEngine';
 import { toValidDocId } from './officialDirectory';
@@ -1065,6 +1074,8 @@ export async function submitPollingUnitResult(
     pdpVotes: number;
     adcVotes: number;
     othersVotes: number;
+    candidateVotes?: Record<string, number>;
+    candidateBreakdown?: CandidateVoteBreakdownEntry[];
     registeredVoters: number;
     accreditedVoters: number;
     validVotes: number;
@@ -1080,6 +1091,7 @@ export async function submitPollingUnitResult(
     asDraft?: boolean;
     isTestData?: boolean;
     clientCreatedAtIso?: string;
+    globalSettings?: GlobalSettings | null;
   },
   existingResult?: ResultSubmission | null,
   existingClientSubmissionId?: string,
@@ -1095,10 +1107,32 @@ export async function submitPollingUnitResult(
     }
   }
 
-  const apc = Math.floor(Number(input.apcVotes));
-  const pdp = Math.floor(Number(input.pdpVotes));
-  const adc = Math.floor(Number(input.adcVotes));
-  const others = Math.floor(Number(input.othersVotes));
+  const electionCategory = normalizeElectionCategory(
+    input.electionCategory || existingResult?.electionCategory || 'HOUSE_OF_REPS'
+  );
+  const categoryLabel = getElectionCategoryLabel(electionCategory, true);
+
+  let effectiveSettings = input.globalSettings ?? null;
+  if (!effectiveSettings && (typeof navigator === 'undefined' || navigator.onLine)) {
+    try {
+      const settingsSnap = await getDoc(doc(db, 'system_settings', 'global'));
+      if (settingsSnap.exists()) {
+        effectiveSettings = settingsSnap.data() as GlobalSettings;
+      }
+    } catch {
+      // Rely on passed snapshot or Firestore rules
+    }
+  }
+
+  if (
+    actor.role !== UserRole.FULL_CONTROL_ADMIN &&
+    !isElectionCategoryOpen(effectiveSettings, electionCategory)
+  ) {
+    throw new Error(
+      `Result submissions for ${getElectionCategoryLabel(electionCategory)} are currently CLOSED by Full Control Admin.`
+    );
+  }
+
   const reg = Math.floor(Number(input.registeredVoters));
   const acc = Math.floor(Number(input.accreditedVoters));
   const valid = Math.floor(Number(input.validVotes));
@@ -1108,26 +1142,43 @@ export async function submitPollingUnitResult(
       ? Math.floor(input.totalVotesCast)
       : valid + rej;
 
-  const validation = validateResultFigures({
-    apcVotes: apc,
-    pdpVotes: pdp,
-    adcVotes: adc,
-    othersVotes: others,
-    registeredVoters: reg,
-    accreditedVoters: acc,
-    validVotes: valid,
-    rejectedVotes: rej,
-    totalVotesCast: totalCast,
-  });
+  let cleanCandidateBreakdown: CandidateVoteBreakdownEntry[] | undefined;
+  let cleanCandidateVotes: Record<string, number> | undefined;
+  let apc = Math.floor(Number(input.apcVotes));
+  let pdp = Math.floor(Number(input.pdpVotes));
+  let adc = Math.floor(Number(input.adcVotes));
+  let others = Math.floor(Number(input.othersVotes));
 
-  if (!validation.isValid) {
-    throw new Error(validation.errors[0]);
-  }
-
-  const discrepancyCheck = analyzeResultDiscrepancies(
-    {
-      id: existingResult?.id,
-      puId: pu.id,
+  if (Array.isArray(input.candidateBreakdown) && input.candidateBreakdown.length > 0) {
+    cleanCandidateBreakdown = input.candidateBreakdown.slice(0, 40).map((entry) => ({
+      candidateId: String(entry.candidateId || entry.partyCode || '').slice(0, 128),
+      partyCode: String(entry.partyCode || 'OTHERS').trim().toUpperCase().slice(0, 24),
+      partyName: String(entry.partyName || entry.partyCode || 'Other').trim().slice(0, 120),
+      candidateName: String(entry.candidateName || entry.partyName || entry.partyCode || '').trim().slice(0, 120),
+      votes: Math.floor(Number(entry.votes)),
+    }));
+    const candValidation = validateCandidateResultFigures({
+      entries: cleanCandidateBreakdown,
+      registeredVoters: reg,
+      accreditedVoters: acc,
+      validVotes: valid,
+      rejectedVotes: rej,
+      totalVotesCast: totalCast,
+    });
+    if (!candValidation.isValid) {
+      throw new Error(candValidation.errors[0]);
+    }
+    cleanCandidateVotes = {};
+    cleanCandidateBreakdown.forEach((entry) => {
+      cleanCandidateVotes![entry.candidateId] = entry.votes;
+    });
+    const rolled = rollUpCandidateVotesToPartyBuckets(cleanCandidateBreakdown);
+    apc = rolled.apcVotes;
+    pdp = rolled.pdpVotes;
+    adc = rolled.adcVotes;
+    others = rolled.othersVotes;
+  } else {
+    const validation = validateResultFigures({
       apcVotes: apc,
       pdpVotes: pdp,
       adcVotes: adc,
@@ -1137,14 +1188,53 @@ export async function submitPollingUnitResult(
       validVotes: valid,
       rejectedVotes: rej,
       totalVotesCast: totalCast,
+    });
+    if (!validation.isValid) {
+      throw new Error(validation.errors[0]);
+    }
+    if (input.candidateVotes && Object.keys(input.candidateVotes).length > 0) {
+      cleanCandidateVotes = { ...input.candidateVotes };
+    }
+  }
+
+  const clientSubmissionId =
+    existingClientSubmissionId || generateClientSubmissionId('res');
+  const docId = toValidDocId(clientSubmissionId);
+
+  if (!existingResult && allSubmissionsForDuplicateCheck) {
+    const activeConflict = allSubmissionsForDuplicateCheck.find(
+      (r) =>
+        r.id !== docId &&
+        r.puId === pu.id &&
+        normalizeElectionCategory(r.electionCategory) === electionCategory &&
+        r.verificationStatus !== VerificationStatus.REJECTED
+    );
+    if (activeConflict) {
+      throw new Error(
+        `An active submission (${activeConflict.verificationStatus}) already exists for ${pu.puCode} in ${getElectionCategoryLabel(electionCategory)}. Open that submission for revision instead of creating a duplicate.`
+      );
+    }
+  }
+
+  const discrepancyCheck = analyzeResultDiscrepancies(
+    {
+      id: existingResult?.id,
+      puId: pu.id,
+      electionCategory,
+      apcVotes: apc,
+      pdpVotes: pdp,
+      adcVotes: adc,
+      othersVotes: others,
+      candidateBreakdown: cleanCandidateBreakdown,
+      registeredVoters: reg,
+      accreditedVoters: acc,
+      validVotes: valid,
+      rejectedVotes: rej,
+      totalVotesCast: totalCast,
       ec8aImageBase64: input.ec8aImageBase64 ?? existingResult?.ec8aImageBase64,
     },
     allSubmissionsForDuplicateCheck || []
   );
-
-  const electionCategory = (input.electionCategory || existingResult?.electionCategory || 'HOUSE_OF_REPS')
-    .trim()
-    .slice(0, 64);
 
   const targetStatus = input.asDraft
     ? VerificationStatus.DRAFT
@@ -1179,6 +1269,8 @@ export async function submitPollingUnitResult(
       pdpVotes: pdp,
       adcVotes: adc,
       othersVotes: others,
+      ...(cleanCandidateVotes ? { candidateVotes: cleanCandidateVotes } : {}),
+      ...(cleanCandidateBreakdown ? { candidateBreakdown: cleanCandidateBreakdown } : {}),
       registeredVoters: reg,
       accreditedVoters: acc,
       validVotes: valid,
@@ -1224,10 +1316,13 @@ export async function submitPollingUnitResult(
         note: input.submissionNotes.trim().slice(0, 1000) || `Revised submission v${nextVersion}`,
         actorUid: uid,
         actorName: actor.displayName.slice(0, 120),
+        electionCategory,
         apcVotes: apc,
         pdpVotes: pdp,
         adcVotes: adc,
         othersVotes: others,
+        ...(cleanCandidateVotes ? { candidateVotes: cleanCandidateVotes } : {}),
+        ...(cleanCandidateBreakdown ? { candidateBreakdown: cleanCandidateBreakdown } : {}),
         registeredVoters: reg,
         accreditedVoters: acc,
         validVotes: valid,
@@ -1256,7 +1351,7 @@ export async function submitPollingUnitResult(
 
       await addTimelineEvent(actor, {
         eventType: 'RESULT_RESUBMITTED',
-        title: `Result Resubmitted (v${nextVersion}) · ${pu.puCode}`,
+        title: `[${categoryLabel}] Result Resubmitted (v${nextVersion}) · ${pu.puCode}`,
         description: `APC: ${apc}, PDP: ${pdp}, ADC: ${adc}, OTHERS: ${others} · Valid: ${valid}, Rejected: ${rej}, Total Cast: ${totalCast}.`,
         lgaId: pu.lgaId,
         wardId: pu.wardId,
@@ -1270,16 +1365,13 @@ export async function submitPollingUnitResult(
         'RESULT_RESUBMITTED',
         'result_submissions',
         existingResult.id,
-        `Resubmitted result v${nextVersion} for ${pu.puCode} (APC=${apc}, PDP=${pdp}, ADC=${adc}, OTHERS=${others}, Valid=${valid}, Total=${totalCast}).`
+        `Resubmitted ${categoryLabel} result v${nextVersion} for ${pu.puCode} (APC=${apc}, PDP=${pdp}, ADC=${adc}, OTHERS=${others}, Valid=${valid}, Total=${totalCast}).`
       );
     }
 
     return existingResult.id;
   }
 
-  const clientSubmissionId =
-    existingClientSubmissionId || generateClientSubmissionId('res');
-  const docId = toValidDocId(clientSubmissionId);
   const ref = doc(db, 'result_submissions', docId);
 
   try {
@@ -1302,6 +1394,8 @@ export async function submitPollingUnitResult(
     pdpVotes: pdp,
     adcVotes: adc,
     othersVotes: others,
+    ...(cleanCandidateVotes ? { candidateVotes: cleanCandidateVotes } : {}),
+    ...(cleanCandidateBreakdown ? { candidateBreakdown: cleanCandidateBreakdown } : {}),
     registeredVoters: reg,
     accreditedVoters: acc,
     validVotes: valid,
@@ -1348,10 +1442,13 @@ export async function submitPollingUnitResult(
       note: input.submissionNotes.trim().slice(0, 1000) || 'Initial polling unit submission',
       actorUid: uid,
       actorName: actor.displayName.slice(0, 120),
+      electionCategory,
       apcVotes: apc,
       pdpVotes: pdp,
       adcVotes: adc,
       othersVotes: others,
+      ...(cleanCandidateVotes ? { candidateVotes: cleanCandidateVotes } : {}),
+      ...(cleanCandidateBreakdown ? { candidateBreakdown: cleanCandidateBreakdown } : {}),
       registeredVoters: reg,
       accreditedVoters: acc,
       validVotes: valid,
@@ -1403,7 +1500,7 @@ export async function submitPollingUnitResult(
 
     await addTimelineEvent(actor, {
       eventType: 'RESULT_SUBMITTED',
-      title: `Result Submitted · ${pu.puCode}`,
+      title: `[${categoryLabel}] Result Submitted · ${pu.puCode}`,
       description: `APC: ${apc}, PDP: ${pdp}, ADC: ${adc}, OTHERS: ${others} · Valid: ${valid}, Rejected: ${rej}, Total Cast: ${totalCast}.`,
       lgaId: pu.lgaId,
       wardId: pu.wardId,
@@ -1413,8 +1510,8 @@ export async function submitPollingUnitResult(
     });
 
     await addNotification(actor, {
-      title: `Result Submitted: ${pu.puCode}`,
-      body: `${actor.displayName} submitted polling unit figures for ${pu.name} (${pu.wardName}).`,
+      title: `[${categoryLabel}] Result Submitted: ${pu.puCode}`,
+      body: `${actor.displayName} submitted ${getElectionCategoryLabel(electionCategory)} figures for ${pu.name} (${pu.wardName}).`,
       type: 'RESULT_SUBMITTED',
       targetLgaId: pu.lgaId,
       targetWardId: pu.wardId,
@@ -1427,7 +1524,7 @@ export async function submitPollingUnitResult(
       'RESULT_SUBMITTED',
       'result_submissions',
       docId,
-      `Submitted result v1 for ${pu.puCode} (APC=${apc}, PDP=${pdp}, ADC=${adc}, OTHERS=${others}, Valid=${valid}, Total=${totalCast}).`
+      `Submitted ${categoryLabel} result v1 for ${pu.puCode} (APC=${apc}, PDP=${pdp}, ADC=${adc}, OTHERS=${others}, Valid=${valid}, Total=${totalCast}).`
     );
   }
 
@@ -1480,17 +1577,14 @@ export async function reviewResultSubmission(
     decision === VerificationStatus.VERIFIED &&
     approvePublic;
 
+  const initialCategoryKey = normalizeElectionCategory(submission.electionCategory);
   const subRef = doc(db, 'result_submissions', submission.id);
-  const approvedRef = doc(db, 'approved_pu_results', submission.puId);
   const wardRef = doc(db, 'wards', submission.wardId);
-  const aggWardRef = doc(db, 'aggregated_results', `ward_${submission.wardId}`);
-  const aggLgaRef = doc(db, 'aggregated_results', `lga_${submission.lgaId}`);
-  const aggConstRef = doc(db, 'aggregated_results', 'constituency_all');
   const historyRef = doc(collection(db, 'result_submissions', submission.id, 'history'));
-  const publicRef = doc(db, 'public_results', submission.puId);
 
   let previousStatusRecorded: string = submission.verificationStatus;
   let liveIsTestData: boolean = Boolean(submission.isTestData);
+  let resolvedCategoryKey = initialCategoryKey;
 
   try {
     await runTransaction(db, async (tx) => {
@@ -1502,6 +1596,8 @@ export async function reviewResultSubmission(
       const liveSub = subSnap.data() as Omit<ResultSubmission, 'id'>;
       previousStatusRecorded = liveSub.verificationStatus;
       liveIsTestData = Boolean(liveSub.isTestData);
+      const categoryKey = normalizeElectionCategory(liveSub.electionCategory);
+      resolvedCategoryKey = categoryKey;
 
       if (
         decision === VerificationStatus.VERIFIED &&
@@ -1531,20 +1627,55 @@ export async function reviewResultSubmission(
             'Cannot approve this result because party totals or vote sums fail mathematical validation. Request correction instead.'
           );
         }
+        if (Array.isArray(liveSub.candidateBreakdown) && liveSub.candidateBreakdown.length > 0) {
+          const candSum = liveSub.candidateBreakdown.reduce((s, b) => s + Number(b.votes || 0), 0);
+          if (candSum !== liveSub.validVotes) {
+            throw new Error(
+              'Cannot approve this result because candidate votes sum does not match total valid votes.'
+            );
+          }
+        }
       }
 
-      const [approvedSnap, wardSnap, aggWardSnap, aggLgaSnap, aggConstSnap] =
-        await Promise.all([
-          tx.get(approvedRef),
-          tx.get(wardRef),
-          tx.get(aggWardRef),
-          tx.get(aggLgaRef),
-          tx.get(aggConstRef),
-        ]);
+      const approvedDocId = getApprovedPuDocId(liveSub.puId, categoryKey);
+      const approvedRef = doc(db, 'approved_pu_results', approvedDocId);
+      const legacyApprovedRef =
+        categoryKey === 'HOUSE_OF_REPS' ? doc(db, 'approved_pu_results', liveSub.puId) : null;
+      const aggWardId = getAggregatedResultDocId(categoryKey, 'WARD', liveSub.wardId);
+      const aggLgaId = getAggregatedResultDocId(categoryKey, 'LGA', liveSub.lgaId);
+      const aggConstId = getAggregatedResultDocId(categoryKey, 'CONSTITUENCY', 'all');
+      const aggWardRef = doc(db, 'aggregated_results', aggWardId);
+      const aggLgaRef = doc(db, 'aggregated_results', aggLgaId);
+      const aggConstRef = doc(db, 'aggregated_results', aggConstId);
+      const publicRef = doc(db, 'public_results', approvedDocId);
+      const legacyPublicRef =
+        categoryKey === 'HOUSE_OF_REPS' ? doc(db, 'public_results', liveSub.puId) : null;
+
+      const [
+        approvedSnap,
+        legacyApprovedSnap,
+        wardSnap,
+        aggWardSnap,
+        aggLgaSnap,
+        aggConstSnap,
+        legacyPublicSnap,
+      ] = await Promise.all([
+        tx.get(approvedRef),
+        legacyApprovedRef ? tx.get(legacyApprovedRef) : Promise.resolve(null),
+        tx.get(wardRef),
+        tx.get(aggWardRef),
+        tx.get(aggLgaRef),
+        tx.get(aggConstRef),
+        legacyPublicRef && canApprovePublicResults(actor.role)
+          ? tx.get(legacyPublicRef)
+          : Promise.resolve(null),
+      ]);
 
       const prevApproved = approvedSnap.exists()
         ? ({ id: approvedSnap.id, ...(approvedSnap.data() as Omit<ApprovedPuResult, 'id'>) } as ApprovedPuResult)
-        : null;
+        : legacyApprovedSnap && legacyApprovedSnap.exists()
+          ? ({ id: legacyApprovedSnap.id, ...(legacyApprovedSnap.data() as Omit<ApprovedPuResult, 'id'>) } as ApprovedPuResult)
+          : null;
 
       let nextApproved: Omit<ApprovedPuResult, 'id' | 'approvedAt' | 'updatedAt'> | null = null;
       if (decision === VerificationStatus.VERIFIED) {
@@ -1555,6 +1686,7 @@ export async function reviewResultSubmission(
           lgaId: liveSub.lgaId,
           wardId: liveSub.wardId,
           wardName: liveSub.wardName,
+          electionCategory: categoryKey,
           sourceSubmissionId: submission.id,
           submittedByUid: liveSub.submittedByUid,
           submittedByName: liveSub.submittedByName,
@@ -1564,6 +1696,8 @@ export async function reviewResultSubmission(
           pdpVotes,
           adcVotes,
           othersVotes,
+          ...(liveSub.candidateVotes ? { candidateVotes: liveSub.candidateVotes } : {}),
+          ...(liveSub.candidateBreakdown ? { candidateBreakdown: liveSub.candidateBreakdown } : {}),
           registeredVoters: liveSub.registeredVoters,
           accreditedVoters: liveSub.accreditedVoters,
           validVotes: liveSub.validVotes,
@@ -1609,10 +1743,13 @@ export async function reviewResultSubmission(
         note: cleanNote,
         actorUid: uid,
         actorName: actor.displayName.slice(0, 120),
+        electionCategory: categoryKey,
         apcVotes,
         pdpVotes,
         adcVotes,
         othersVotes,
+        ...(liveSub.candidateVotes ? { candidateVotes: liveSub.candidateVotes } : {}),
+        ...(liveSub.candidateBreakdown ? { candidateBreakdown: liveSub.candidateBreakdown } : {}),
         registeredVoters: liveSub.registeredVoters,
         accreditedVoters: liveSub.accreditedVoters,
         validVotes: liveSub.validVotes,
@@ -1634,8 +1771,12 @@ export async function reviewResultSubmission(
             approvedAt: prevApproved?.approvedAt ?? serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
+          if (legacyApprovedRef && legacyApprovedSnap?.exists() && approvedDocId !== liveSub.puId) {
+            tx.delete(legacyApprovedRef);
+          }
         } else if (prevApproved) {
-          tx.delete(approvedRef);
+          if (approvedSnap.exists()) tx.delete(approvedRef);
+          if (legacyApprovedRef && legacyApprovedSnap?.exists()) tx.delete(legacyApprovedRef);
         }
 
         const existingWardAgg = aggWardSnap.exists()
@@ -1652,12 +1793,13 @@ export async function reviewResultSubmission(
           ...applyAggregationDelta(
             existingWardAgg,
             {
-              id: `ward_${liveSub.wardId}`,
+              id: aggWardId,
               scopeType: 'WARD',
               scopeId: liveSub.wardId,
               lgaId: liveSub.lgaId,
               wardId: liveSub.wardId,
               label: wardLabel,
+              electionCategory: categoryKey,
               actorUid: uid,
             },
             delta
@@ -1669,12 +1811,13 @@ export async function reviewResultSubmission(
           ...applyAggregationDelta(
             existingLgaAgg,
             {
-              id: `lga_${liveSub.lgaId}`,
+              id: aggLgaId,
               scopeType: 'LGA',
               scopeId: liveSub.lgaId,
               lgaId: liveSub.lgaId,
               wardId: '',
               label: lgaLabel,
+              electionCategory: categoryKey,
               actorUid: uid,
             },
             delta
@@ -1686,12 +1829,13 @@ export async function reviewResultSubmission(
           ...applyAggregationDelta(
             existingConstAgg,
             {
-              id: 'constituency_all',
+              id: aggConstId,
               scopeType: 'CONSTITUENCY',
               scopeId: 'all',
               lgaId: 'all',
               wardId: '',
-              label: 'Funtua–Dandume Federal Constituency',
+              label: `${getElectionCategoryLabel(categoryKey, true)} · Funtua–Dandume`,
+              electionCategory: categoryKey,
               actorUid: uid,
             },
             delta
@@ -1703,14 +1847,18 @@ export async function reviewResultSubmission(
       if (canApprovePublicResults(actor.role)) {
         if (allowPublic) {
           tx.set(publicRef, {
+            puId: liveSub.puId,
             puCode: liveSub.puCode,
             puName: liveSub.puName,
             wardName: liveSub.wardName,
             lgaId: liveSub.lgaId,
+            electionCategory: categoryKey,
             apcVotes,
             pdpVotes,
             adcVotes,
             othersVotes,
+            ...(liveSub.candidateVotes ? { candidateVotes: liveSub.candidateVotes } : {}),
+            ...(liveSub.candidateBreakdown ? { candidateBreakdown: liveSub.candidateBreakdown } : {}),
             registeredVoters: liveSub.registeredVoters,
             accreditedVoters: liveSub.accreditedVoters,
             validVotes: liveSub.validVotes,
@@ -1719,8 +1867,14 @@ export async function reviewResultSubmission(
             approvedByUid: uid,
             verifiedAt: serverTimestamp(),
           });
+          if (legacyPublicRef && legacyPublicSnap?.exists() && approvedDocId !== liveSub.puId) {
+            tx.delete(legacyPublicRef);
+          }
         } else {
           tx.delete(publicRef);
+          if (legacyPublicRef && legacyPublicSnap?.exists()) {
+            tx.delete(legacyPublicRef);
+          }
         }
       }
     });
@@ -1748,9 +1902,11 @@ export async function reviewResultSubmission(
     // Non-fatal
   }
 
+  const shortCategory = getElectionCategoryLabel(resolvedCategoryKey, true);
+
   await addTimelineEvent(actor, {
     eventType: `RESULT_${decision}`,
-    title: `Result ${decision} · ${submission.puCode}`,
+    title: `[${shortCategory}] Result ${decision} · ${submission.puCode}`,
     description: `${actor.displayName} (${previousStatusRecorded} -> ${decision}): ${cleanNote}`,
     lgaId: submission.lgaId,
     wardId: submission.wardId,
@@ -1760,7 +1916,7 @@ export async function reviewResultSubmission(
   });
 
   await addNotification(actor, {
-    title: `Result ${decision}: ${submission.puCode}`,
+    title: `[${shortCategory}] Result ${decision}: ${submission.puCode}`,
     body: `${submission.puName} submission marked ${decision}. Note: ${cleanNote}`,
     type: 'VERIFICATION_DECISION',
     targetLgaId: submission.lgaId,
@@ -1774,7 +1930,7 @@ export async function reviewResultSubmission(
     `RESULT_${decision}`,
     'result_submissions',
     submission.id,
-    `Reviewed ${submission.puCode} (${previousStatusRecorded} -> ${decision}, public=${allowPublic}). Note: ${cleanNote}`
+    `Reviewed [${shortCategory}] ${submission.puCode} (${previousStatusRecorded} -> ${decision}, public=${allowPublic}). Note: ${cleanNote}`
   );
 }
 
@@ -1895,7 +2051,7 @@ export async function syncSingleQueuedItem(
   item: OfflineQueuedItem,
   pollingUnits: PollingUnit[],
   existingResults: ResultSubmission[],
-  options?: { serverTombstones?: Set<string>; force?: boolean }
+  options?: { serverTombstones?: Set<string>; force?: boolean; globalSettings?: GlobalSettings | null }
 ): Promise<boolean> {
   if (!navigator.onLine) return false;
 
@@ -2178,21 +2334,31 @@ export async function syncSingleQueuedItem(
         item.clientSubmissionId
       );
     } else if (item.reportType === 'RESULT_SUBMISSION') {
+      const itemCategory = normalizeElectionCategory(
+        typeof item.payload?.electionCategory === 'string'
+          ? item.payload.electionCategory
+          : ''
+      );
       const prev =
         (targetResultId
           ? existingResults.find((r) => r.id === targetResultId)
           : undefined) ||
-        existingResults.find((r) => r.puId === pu.id) ||
+        existingResults.find(
+          (r) =>
+            r.puId === pu.id &&
+            normalizeElectionCategory(r.electionCategory) === itemCategory &&
+            r.verificationStatus !== VerificationStatus.REJECTED
+        ) ||
         null;
 
       if (prev && prev.verificationStatus === VerificationStatus.VERIFIED && !options?.force) {
         await updateQueueItemStatus(
           item.clientSubmissionId,
           'SYNC_FAILED',
-          'Server already has an FDMIS Verified result for this polling unit.',
+          `Server already has an FDMIS Verified ${getElectionCategoryLabel(itemCategory, true)} result for this polling unit.`,
           {
             state: 'CONFLICT_DETECTED',
-            serverSummary: `Server holds VERIFIED result v${prev.version} (APC ${prev.apcVotes}, PDP ${prev.pdpVotes}, ADC ${prev.adcVotes}, Others ${prev.othersVotes}).`,
+            serverSummary: `Server holds VERIFIED ${getElectionCategoryLabel(itemCategory, true)} result v${prev.version} (APC ${prev.apcVotes}, PDP ${prev.pdpVotes}, ADC ${prev.adcVotes}, Others ${prev.othersVotes}).`,
           }
         );
         return false;
@@ -2203,6 +2369,8 @@ export async function syncSingleQueuedItem(
         pu,
         {
           ...(item.payload as Parameters<typeof submitPollingUnitResult>[2]),
+          electionCategory: itemCategory,
+          globalSettings: options?.globalSettings ?? null,
           clientCreatedAtIso: item.createdAtIso,
         },
         prev,
@@ -2217,7 +2385,9 @@ export async function syncSingleQueuedItem(
     const msg = err instanceof Error ? err.message : 'Unable to synchronize submission.';
     const isConflict =
       msg.includes('already FDMIS Verified') ||
-      msg.includes('silently overwritten');
+      msg.includes('silently overwritten') ||
+      msg.includes('currently CLOSED') ||
+      msg.includes('active submission');
     await updateQueueItemStatus(
       item.clientSubmissionId,
       'SYNC_FAILED',
@@ -2237,7 +2407,7 @@ export async function flushOfflineQueue(
   actor: UserAccount,
   pollingUnits: PollingUnit[],
   existingResults: ResultSubmission[],
-  options?: { force?: boolean }
+  options?: { force?: boolean; globalSettings?: GlobalSettings | null }
 ): Promise<{ syncedCount: number; failedCount: number }> {
   if (!navigator.onLine) {
     return { syncedCount: 0, failedCount: 0 };
@@ -2273,7 +2443,11 @@ export async function flushOfflineQueue(
         item,
         pollingUnits,
         existingResults,
-        { serverTombstones, force: options?.force }
+        {
+          serverTombstones,
+          force: options?.force,
+          globalSettings: options?.globalSettings,
+        }
       );
       if (ok) syncedCount += 1;
       else failedCount += 1;

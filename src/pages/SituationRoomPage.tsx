@@ -31,6 +31,9 @@ import {
   VerificationStatusBadge,
 } from '../components/StatusBadge';
 import {
+  ELECTION_CATEGORY_KEYS,
+  ELECTION_CATEGORY_META,
+  ELECTION_STAGES,
   FIXED_PARTIES,
   IncidentUrgency,
   LGA_DEFINITIONS,
@@ -43,11 +46,16 @@ import {
   canManageOperationsOfficers,
   formatFirestoreTime,
   getAuthorizedLgas,
+  getElectionCategoryLabel,
+  isElectionCategoryOpen,
   isIncidentActive,
   isPuReporting,
+  normalizeElectionCategory,
   type AgentCheckIn,
   type AggregatedResult,
   type ApprovedPuResult,
+  type ElectionCandidate,
+  type ElectionCategoryKey,
   type EmergencyContact,
   type GlobalSettings,
   type IncidentReport,
@@ -76,6 +84,7 @@ interface SituationRoomPageProps {
   results: ResultSubmission[];
   approvedPuResults: ApprovedPuResult[];
   aggregatedResults: AggregatedResult[];
+  electionCandidates?: ElectionCandidate[];
   partyConfigs: Record<PartyCode, PartyConfig | null>;
   emergencyContacts: EmergencyContact[];
   settings: GlobalSettings | null;
@@ -93,6 +102,7 @@ export function SituationRoomPage({
   results,
   approvedPuResults,
   aggregatedResults: _aggregatedResults,
+  electionCandidates = [],
   partyConfigs,
   emergencyContacts,
   settings,
@@ -103,6 +113,7 @@ export function SituationRoomPage({
   const [lgaFilter, setLgaFilter] = useState<'all' | LgaId>('all');
   const [wardFilter, setWardFilter] = useState<string>('all');
   const [puFilter, setPuFilter] = useState<string>('all');
+  const [selectedCategory, setSelectedCategory] = useState<ElectionCategoryKey>('HOUSE_OF_REPS');
 
   const isPuAgent = user.role === UserRole.POLLING_UNIT_AGENT;
   const isOrdinaryUser = user.role === UserRole.ORDINARY_USER;
@@ -172,9 +183,17 @@ export function SituationRoomPage({
     [results, lgaFilter, wardFilter, puFilter]
   );
 
+  const categoryCandidates = useMemo(
+    () =>
+      electionCandidates.filter(
+        (c) => c.electionCategory === selectedCategory && c.isActive !== false
+      ),
+    [electionCandidates, selectedCategory]
+  );
+
   const canonicalApproved = useMemo(
-    () => getCanonicalApprovedPuResults(approvedPuResults, results),
-    [approvedPuResults, results]
+    () => getCanonicalApprovedPuResults(approvedPuResults, results, selectedCategory),
+    [approvedPuResults, results, selectedCategory]
   );
 
   const filteredApproved = useMemo(
@@ -197,38 +216,87 @@ export function SituationRoomPage({
     );
   }, [puFilter, wardFilter, lgaFilter, wards, filteredPus.length, isFullAdmin, authorizedLgas]);
 
-  const pendingVerificationCount = useMemo(
+  const filteredCategoryResults = useMemo(
     () =>
       filteredResults.filter(
+        (r) => normalizeElectionCategory(r.electionCategory) === selectedCategory
+      ),
+    [filteredResults, selectedCategory]
+  );
+
+  const pendingVerificationCount = useMemo(
+    () =>
+      filteredCategoryResults.filter(
         (r) =>
           r.verificationStatus === VerificationStatus.SUBMITTED ||
-          r.verificationStatus === VerificationStatus.UNDER_REVIEW
+          r.verificationStatus === VerificationStatus.PENDING_VERIFICATION ||
+          r.verificationStatus === VerificationStatus.UNDER_REVIEW ||
+          r.verificationStatus === VerificationStatus.DISCREPANCY_DETECTED
       ).length,
-    [filteredResults]
+    [filteredCategoryResults]
   );
 
   const chartSummary = useMemo(
-    () => summarizeVoteTotals(filteredApproved, expectedPusForView, pendingVerificationCount),
-    [filteredApproved, expectedPusForView, pendingVerificationCount]
+    () =>
+      summarizeVoteTotals(
+        filteredApproved,
+        expectedPusForView,
+        pendingVerificationCount,
+        categoryCandidates
+      ),
+    [filteredApproved, expectedPusForView, pendingVerificationCount, categoryCandidates]
   );
+
+  const categoryProgressMatrix = useMemo(() => {
+    return ELECTION_CATEGORY_KEYS.map((cat) => {
+      const catCanonical = getCanonicalApprovedPuResults(approvedPuResults, results, cat).filter(
+        matchesArea
+      );
+      const catResults = filteredResults.filter(
+        (r) => normalizeElectionCategory(r.electionCategory) === cat
+      );
+      const pending = catResults.filter(
+        (r) =>
+          r.verificationStatus === VerificationStatus.SUBMITTED ||
+          r.verificationStatus === VerificationStatus.PENDING_VERIFICATION ||
+          r.verificationStatus === VerificationStatus.UNDER_REVIEW ||
+          r.verificationStatus === VerificationStatus.DISCREPANCY_DETECTED
+      ).length;
+      const isOpen = isElectionCategoryOpen(settings, cat);
+      return {
+        category: cat,
+        meta: ELECTION_CATEGORY_META[cat],
+        isOpen,
+        verifiedCount: catCanonical.length,
+        submittedCount: catResults.filter((r) => r.verificationStatus !== VerificationStatus.DRAFT).length,
+        pendingCount: pending,
+      };
+    });
+  }, [approvedPuResults, results, filteredResults, settings, lgaFilter, wardFilter, puFilter]);
+
+  const selectedCategoryLabel = getElectionCategoryLabel(selectedCategory);
 
   const chartScopeTitle = useMemo(() => {
     if (puFilter !== 'all') {
       const pu = pollingUnits.find((p) => p.id === puFilter);
-      return pu ? `Polling Unit Result · ${pu.puCode} (${pu.name})` : 'Polling Unit Verified Result';
+      return pu
+        ? `${selectedCategoryLabel} · ${pu.puCode} (${pu.name})`
+        : `${selectedCategoryLabel} · Polling Unit Result`;
     }
     if (wardFilter !== 'all') {
       const w = wards.find((item) => item.id === wardFilter);
-      return w ? `Ward Result Summary · ${w.name}` : 'Ward Verified Result Summary';
+      return w
+        ? `${selectedCategoryLabel} · ${w.name} Ward`
+        : `${selectedCategoryLabel} · Ward Summary`;
     }
     if (lgaFilter !== 'all') {
-      return `${LGA_DEFINITIONS[lgaFilter].displayName} Verified Result Summary`;
+      return `${selectedCategoryLabel} · ${LGA_DEFINITIONS[lgaFilter].displayName}`;
     }
     if (authorizedLgas.length === 1) {
-      return `${LGA_DEFINITIONS[authorizedLgas[0]].displayName} Verified Result Summary`;
+      return `${selectedCategoryLabel} · ${LGA_DEFINITIONS[authorizedLgas[0]].displayName}`;
     }
-    return 'Constituency Verified Result Summary (Funtua & Dandume)';
-  }, [puFilter, wardFilter, lgaFilter, pollingUnits, wards, authorizedLgas]);
+    return `${selectedCategoryLabel} · Constituency Verified Summary`;
+  }, [puFilter, wardFilter, lgaFilter, pollingUnits, wards, authorizedLgas, selectedCategoryLabel]);
 
   // --- DEDICATED ORDINARY USER FIELD VIEW ---
   if (isOrdinaryUser) {
@@ -352,13 +420,21 @@ export function SituationRoomPage({
   if (isPuAgent) {
     const assignedPu =
       pollingUnits.find((p) => p.id === user.assignedPollingUnitId) || pollingUnits[0] || null;
-    const myCheckIn = checkIns.find((c) => c.puId === (assignedPu?.id || user.assignedPollingUnitId));
-    const myResult = results.find((r) => r.puId === (assignedPu?.id || user.assignedPollingUnitId));
-    const myApproved = canonicalApproved.filter(
-      (a) => a.puId === (assignedPu?.id || user.assignedPollingUnitId)
+    const targetPuId = assignedPu?.id || user.assignedPollingUnitId;
+    const myCheckIn = checkIns.find((c) => c.puId === targetPuId);
+    const myResult = results.find(
+      (r) =>
+        r.puId === targetPuId &&
+        normalizeElectionCategory(r.electionCategory) === selectedCategory
     );
+    const myApproved = canonicalApproved.filter((a) => a.puId === targetPuId);
     const myIncidents = incidents.filter((i) => isIncidentActive(i.status));
-    const myPuSummary = summarizeVoteTotals(myApproved, assignedPu ? 1 : 0, myResult && myResult.verificationStatus === VerificationStatus.SUBMITTED ? 1 : 0);
+    const myPuSummary = summarizeVoteTotals(
+      myApproved,
+      assignedPu ? 1 : 0,
+      myResult && myResult.verificationStatus === VerificationStatus.SUBMITTED ? 1 : 0,
+      categoryCandidates
+    );
 
     return (
       <div className="space-y-3.5 sm:space-y-4">
@@ -487,8 +563,39 @@ export function SituationRoomPage({
 
         <WhatsAppGroupCard settings={settings} compact />
 
+        <section className="fdmis-surface p-3 sm:p-3.5 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-bold text-[#102B3F]">Election Category View</span>
+            <span
+              className={`rounded-md px-2 py-0.5 text-[10px] font-bold ${
+                isElectionCategoryOpen(settings, selectedCategory)
+                  ? 'bg-emerald-100 text-emerald-900'
+                  : 'bg-slate-200 text-slate-700'
+              }`}
+            >
+              {isElectionCategoryOpen(settings, selectedCategory) ? 'OPEN' : 'CLOSED'}
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {ELECTION_CATEGORY_KEYS.map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => setSelectedCategory(cat)}
+                className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                  selectedCategory === cat
+                    ? 'bg-[#06452F] text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                {ELECTION_CATEGORY_META[cat].shortLabel}
+              </button>
+            ))}
+          </div>
+        </section>
+
         <ResultBarChart
-          title="Assigned Polling Unit Verified Totals"
+          title={`Assigned Polling Unit · ${selectedCategoryLabel}`}
           subtitle={
             assignedPu
               ? `${assignedPu.puCode} · ${assignedPu.name}`
@@ -496,7 +603,7 @@ export function SituationRoomPage({
           }
           summary={myPuSummary}
           partyConfigs={partyConfigs}
-          emptyMessage="Your polling unit result has not been FDMIS verified yet."
+          emptyMessage={`Your polling unit ${selectedCategoryLabel} result has not been FDMIS verified yet.`}
         />
       </div>
     );
@@ -863,7 +970,7 @@ export function SituationRoomPage({
         </div>
       </section>
 
-      {/* Module 1: Live Election Situation Map & Geographic Coverage */}
+      {/* Module 1: Live Election Situation Map, Ward Turnout & Incident Heatmaps */}
       {pollingUnits.length > 0 ? (
         <SituationMapPanel
           wards={wards}
@@ -871,9 +978,85 @@ export function SituationRoomPage({
           checkIns={checkIns}
           incidents={incidents}
           results={results}
+          approvedPuResults={approvedPuResults}
+          electionCandidates={electionCandidates}
+          selectedElectionCategory={selectedCategory}
           users={users}
         />
       ) : null}
+
+      {/* Two-Stage & 5-Category Election Matrix */}
+      <section className="fdmis-surface p-3.5 sm:p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-display text-sm font-bold text-[#102B3F]">
+              Federal &amp; State Election Stages · Collation Matrix
+            </h3>
+            <p className="text-xs text-slate-500">
+              Select any election category below to inspect independent tallies, verification queues, and ward coverage.
+            </p>
+          </div>
+          {isFullAdmin ? (
+            <button
+              type="button"
+              onClick={() => onNavigate('settings')}
+              className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold text-[#102B3F] hover:bg-slate-50"
+            >
+              <Settings className="h-3.5 w-3.5 text-[#06452F]" />
+              <span>Open/Close Categories</span>
+            </button>
+          ) : null}
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          {ELECTION_STAGES.map((stage) => (
+            <div key={stage.key} className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 space-y-2">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                {stage.shortLabel} · {stage.label}
+              </p>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                {stage.categories.map((cat) => {
+                  const row = categoryProgressMatrix.find((m) => m.category === cat);
+                  const isActive = selectedCategory === cat;
+                  return (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setSelectedCategory(cat)}
+                      className={`rounded-xl border p-2.5 text-left transition-all ${
+                        isActive
+                          ? 'border-[#06452F] bg-[#ECF8F1] ring-1 ring-[#06452F]'
+                          : 'border-slate-200 bg-white hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-xs font-bold text-[#102B3F] truncate">
+                          {ELECTION_CATEGORY_META[cat].shortLabel}
+                        </span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[9.5px] font-bold ${
+                            row?.isOpen
+                              ? 'bg-emerald-100 text-emerald-900'
+                              : 'bg-slate-200 text-slate-700'
+                          }`}
+                        >
+                          {row?.isOpen ? 'OPEN' : 'CLOSED'}
+                        </span>
+                      </div>
+                      <p className="mt-1.5 font-mono text-xs font-bold text-[#06452F] tabular-nums">
+                        {row?.verifiedCount ?? 0} / {expectedPusForView} verified
+                      </p>
+                      <p className="text-[10.5px] text-slate-500 tabular-nums">
+                        {row?.pendingCount ?? 0} pending · {row?.submittedCount ?? 0} sub.
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
 
       {/* Interactive Verified Result Bar Chart & Standings Table */}
       <ResultBarChart
@@ -889,10 +1072,10 @@ export function SituationRoomPage({
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
             <div>
               <h3 className="font-display text-sm font-bold text-[#102B3F]">
-                LGA-by-LGA Verified Tally Comparison
+                LGA-by-LGA Verified Tally Comparison · {selectedCategoryLabel}
               </h3>
               <p className="text-xs text-slate-500">
-                Live verified party vote distribution between Funtua LGA (20-14) and Dandume LGA (20/07)
+                Live verified party vote distribution between Funtua LGA (20-14) and Dandume LGA (20/07) for {selectedCategoryLabel}
               </p>
             </div>
             <button
@@ -901,7 +1084,7 @@ export function SituationRoomPage({
               className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1 text-xs font-semibold text-[#102B3F] hover:bg-[#F5F7FA]"
             >
               <Flag className="h-3.5 w-3.5 text-[#06452F]" aria-hidden="true" />
-              <span>Manage Party Logos</span>
+              <span>Manage Parties &amp; Candidates</span>
             </button>
           </div>
           <div className="mt-2.5 overflow-x-auto">
@@ -910,25 +1093,42 @@ export function SituationRoomPage({
                 <tr className="border-b border-slate-200 bg-[#F5F7FA] font-semibold text-slate-600">
                   <th className="px-3 py-2">LGA</th>
                   <th className="px-3 py-2 text-right">Verified PUs</th>
-                  {FIXED_PARTIES.map((p) => (
-                    <th key={p.code} className="px-3 py-2 text-right">
-                      <span className="inline-flex items-center gap-1.5">
-                        <PartyLogo
-                          partyCode={p.code}
-                          partyConfig={partyConfigs[p.code]}
-                          size="xs"
-                        />
-                        <span>{p.code}</span>
-                      </span>
-                    </th>
-                  ))}
+                  {categoryCandidates.length > 0 ? (
+                    categoryCandidates.map((cand) => (
+                      <th key={cand.id} className="px-3 py-2 text-right whitespace-nowrap">
+                        <span title={`${cand.partyName} — ${cand.candidateName}`}>
+                          {cand.partyCode} ({cand.candidateName.split(' ')[0]})
+                        </span>
+                      </th>
+                    ))
+                  ) : (
+                    FIXED_PARTIES.map((p) => (
+                      <th key={p.code} className="px-3 py-2 text-right">
+                        <span className="inline-flex items-center gap-1.5">
+                          <PartyLogo
+                            partyCode={p.code}
+                            partyConfig={partyConfigs[p.code]}
+                            size="xs"
+                          />
+                          <span>{p.code}</span>
+                        </span>
+                      </th>
+                    ))
+                  )}
                   <th className="px-3 py-2 text-right">Valid Votes</th>
                   <th className="px-3 py-2 text-right">Total Cast</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {(['funtua', 'dandume'] as const).map((id) => {
-                  const lgaSummary = buildLgaSummary(id, canonicalApproved, pollingUnits, results);
+                  const lgaSummary = buildLgaSummary(
+                    id,
+                    canonicalApproved,
+                    pollingUnits,
+                    results,
+                    selectedCategory,
+                    categoryCandidates
+                  );
                   const def = LGA_DEFINITIONS[id];
                   return (
                     <tr key={id} className="hover:bg-[#F5F7FA]/70">
@@ -938,18 +1138,36 @@ export function SituationRoomPage({
                       <td className="px-3 py-2.5 text-right font-mono tabular-nums">
                         {lgaSummary.verifiedPuCount} / {lgaSummary.expectedPuCount}
                       </td>
-                      <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums">
-                        {lgaSummary.apcVotes.toLocaleString()}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums">
-                        {lgaSummary.pdpVotes.toLocaleString()}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums">
-                        {lgaSummary.adcVotes.toLocaleString()}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums">
-                        {lgaSummary.othersVotes.toLocaleString()}
-                      </td>
+                      {categoryCandidates.length > 0 ? (
+                        categoryCandidates.map((cand) => {
+                          const st = lgaSummary.candidateStandings.find(
+                            (x) => x.candidateId === cand.id
+                          );
+                          return (
+                            <td
+                              key={cand.id}
+                              className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums"
+                            >
+                              {(st?.votes ?? 0).toLocaleString()}
+                            </td>
+                          );
+                        })
+                      ) : (
+                        <>
+                          <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums">
+                            {lgaSummary.apcVotes.toLocaleString()}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums">
+                            {lgaSummary.pdpVotes.toLocaleString()}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums">
+                            {lgaSummary.adcVotes.toLocaleString()}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums">
+                            {lgaSummary.othersVotes.toLocaleString()}
+                          </td>
+                        </>
+                      )}
                       <td className="px-3 py-2.5 text-right font-mono font-semibold text-[#168653] tabular-nums">
                         {lgaSummary.validVotes.toLocaleString()}
                       </td>

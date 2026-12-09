@@ -194,6 +194,73 @@ service cloud.firestore {
       ];
     }
 
+    function isValidElectionCategoryValue(cat) {
+      return cat in [
+        'PRESIDENTIAL',
+        'SENATORIAL',
+        'HOUSE_OF_REPS',
+        'GOVERNORSHIP',
+        'STATE_ASSEMBLY',
+        'Presidential',
+        'Senatorial (Katsina South)',
+        'House of Representatives (Funtua/Dandume)',
+        'Governorship',
+        'State House of Assembly'
+      ];
+    }
+
+    function canonicalCategoryForOpenCheck(cat) {
+      return (cat == 'PRESIDENTIAL' || cat == 'Presidential') ? 'PRESIDENTIAL'
+        : (cat == 'SENATORIAL' || cat == 'Senatorial (Katsina South)') ? 'SENATORIAL'
+        : (cat == 'GOVERNORSHIP' || cat == 'Governorship') ? 'GOVERNORSHIP'
+        : (cat == 'STATE_ASSEMBLY' || cat == 'State House of Assembly') ? 'STATE_ASSEMBLY'
+        : 'HOUSE_OF_REPS';
+    }
+
+    function submissionCategoryOrDefault(data) {
+      return ('electionCategory' in data && data.electionCategory != null && data.electionCategory != '')
+        ? data.electionCategory
+        : 'HOUSE_OF_REPS';
+    }
+
+    function isElectionCategoryOpen(cat) {
+      return !exists(/databases/$(database)/documents/system_settings/global) ||
+        !('electionCategoryStates' in get(/databases/$(database)/documents/system_settings/global).data) ||
+        !(get(/databases/$(database)/documents/system_settings/global).data.electionCategoryStates is map) ||
+        !(canonicalCategoryForOpenCheck(cat) in get(/databases/$(database)/documents/system_settings/global).data.electionCategoryStates) ||
+        get(/databases/$(database)/documents/system_settings/global).data.electionCategoryStates[canonicalCategoryForOpenCheck(cat)] != 'CLOSED';
+    }
+
+    function isValidCandidateVoteMap(data) {
+      return !('candidateVotes' in data) ||
+        data.candidateVotes == null ||
+        (data.candidateVotes is map && data.candidateVotes.size() <= 40);
+    }
+
+    function isValidCandidateBreakdown(data) {
+      return !('candidateBreakdown' in data) ||
+        data.candidateBreakdown == null ||
+        (data.candidateBreakdown is list &&
+          data.candidateBreakdown.size() <= 40 &&
+          (data.candidateBreakdown.size() == 0 || data.candidateBreakdown[0] is map));
+    }
+
+    function isValidElectionCandidate(data) {
+      return data.keys().hasAll(['electionCategory', 'partyCode', 'partyName', 'candidateName', 'ballotOrder', 'isActive', 'updatedByUid', 'updatedByName', 'updatedAt']) &&
+        data.keys().hasOnly(['electionCategory', 'partyCode', 'partyName', 'candidateName', 'runningMateName', 'ballotOrder', 'isActive', 'updatedByUid', 'updatedByName', 'createdAt', 'updatedAt']) &&
+        data.electionCategory in ['PRESIDENTIAL', 'SENATORIAL', 'HOUSE_OF_REPS', 'GOVERNORSHIP', 'STATE_ASSEMBLY'] &&
+        data.partyCode is string && data.partyCode.size() >= 1 && data.partyCode.size() <= 24 &&
+        data.partyName is string && data.partyName.size() >= 1 && data.partyName.size() <= 120 &&
+        data.candidateName is string && data.candidateName.size() >= 2 && data.candidateName.size() <= 120 &&
+        (!('runningMateName' in data) || data.runningMateName == null || (data.runningMateName is string && data.runningMateName.size() <= 120)) &&
+        data.ballotOrder is int && data.ballotOrder >= 1 && data.ballotOrder <= 100 &&
+        data.isActive is bool &&
+        data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128 &&
+        data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 120 &&
+        (!('createdAt' in data) || data.createdAt == null || (data.createdAt is timestamp && data.createdAt <= request.time)) &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
     function isValidPartyVotesOptional(data) {
       return (!('apcVotes' in data) || (data.apcVotes is int && data.apcVotes >= 0 && data.apcVotes <= 50000)) &&
         (!('pdpVotes' in data) || (data.pdpVotes is int && data.pdpVotes >= 0 && data.pdpVotes <= 50000)) &&
@@ -225,7 +292,7 @@ service cloud.firestore {
 
     function isValidGlobalSettings(data) {
       return data.keys().hasAll(['inactivityTimeoutMinutes', 'mfaPrepared', 'publicSummaryEnabled', 'smsFallbackConfigured', 'whatsappConfigured', 'emailConfigured', 'updatedByUid', 'updatedAt']) &&
-        data.keys().hasOnly(['inactivityTimeoutMinutes', 'offlineSessionMaxDays', 'mfaPrepared', 'publicSummaryEnabled', 'smsFallbackConfigured', 'whatsappConfigured', 'emailConfigured', 'whatsappGroupName', 'whatsappGroupUrl', 'whatsappGroupEnabled', 'updatedByUid', 'updatedAt']) &&
+        data.keys().hasOnly(['inactivityTimeoutMinutes', 'offlineSessionMaxDays', 'mfaPrepared', 'publicSummaryEnabled', 'smsFallbackConfigured', 'whatsappConfigured', 'emailConfigured', 'whatsappGroupName', 'whatsappGroupUrl', 'whatsappGroupEnabled', 'electionCategoryStates', 'updatedByUid', 'updatedAt']) &&
         data.inactivityTimeoutMinutes is int && data.inactivityTimeoutMinutes >= 5 && data.inactivityTimeoutMinutes <= 480 &&
         (!('offlineSessionMaxDays' in data) || (data.offlineSessionMaxDays is int && data.offlineSessionMaxDays >= 1 && data.offlineSessionMaxDays <= 30)) &&
         data.mfaPrepared is bool &&
@@ -236,6 +303,10 @@ service cloud.firestore {
         (!('whatsappGroupName' in data) || (data.whatsappGroupName is string && data.whatsappGroupName.size() >= 1 && data.whatsappGroupName.size() <= 120)) &&
         (!('whatsappGroupUrl' in data) || (data.whatsappGroupUrl is string && data.whatsappGroupUrl.size() <= 400 && (data.whatsappGroupUrl == '' || data.whatsappGroupUrl.matches('^https://chat\\.whatsapp\\.com/[A-Za-z0-9_?=&%+\\-/]+$')))) &&
         (!('whatsappGroupEnabled' in data) || data.whatsappGroupEnabled is bool) &&
+        (!('electionCategoryStates' in data) || data.electionCategoryStates == null || (
+          data.electionCategoryStates is map &&
+          data.electionCategoryStates.keys().hasOnly(['PRESIDENTIAL', 'SENATORIAL', 'HOUSE_OF_REPS', 'GOVERNORSHIP', 'STATE_ASSEMBLY'])
+        )) &&
         data.updatedByUid is string && data.updatedByUid.size() <= 128 &&
         data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -568,6 +639,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'puId', 'puCode', 'puName', 'lgaId', 'wardId', 'wardName', 'submittedByUid', 'submittedByName',
           'electionCategory', 'apcVotes', 'pdpVotes', 'adcVotes', 'othersVotes',
+          'candidateVotes', 'candidateBreakdown',
           'registeredVoters', 'accreditedVoters', 'validVotes', 'rejectedVotes', 'totalVotesCast',
           'bvasStatus', 'bvasNotes', 'submissionNotes', 'ec8aImageBase64', 'ec8aFileName',
           'discrepancyFlag', 'discrepancySummary', 'duplicateOfSubmissionId', 'ocrAssistedReviewNote',
@@ -583,8 +655,10 @@ service cloud.firestore {
         data.wardName is string && data.wardName.size() <= 120 &&
         data.submittedByUid is string && data.submittedByUid.size() <= 128 &&
         data.submittedByName is string && data.submittedByName.size() <= 120 &&
-        (!('electionCategory' in data) || data.electionCategory == null || (data.electionCategory is string && data.electionCategory.size() <= 64)) &&
+        (!('electionCategory' in data) || data.electionCategory == null || data.electionCategory == '' || isValidElectionCategoryValue(data.electionCategory)) &&
         isValidPartyVotesOptional(data) &&
+        isValidCandidateVoteMap(data) &&
+        isValidCandidateBreakdown(data) &&
         data.registeredVoters is int && data.registeredVoters >= 0 && data.registeredVoters <= 50000 &&
         data.accreditedVoters is int && data.accreditedVoters >= 0 && data.accreditedVoters <= 50000 &&
         data.validVotes is int && data.validVotes >= 0 && data.validVotes <= 50000 &&
@@ -617,14 +691,17 @@ service cloud.firestore {
 
     function isValidResultHistory(data) {
       return data.keys().hasAll(['action', 'previousStatus', 'newStatus', 'note', 'actorUid', 'actorName', 'registeredVoters', 'accreditedVoters', 'validVotes', 'rejectedVotes', 'totalVotesCast', 'createdAt']) &&
-        data.keys().hasOnly(['action', 'previousStatus', 'newStatus', 'note', 'actorUid', 'actorName', 'apcVotes', 'pdpVotes', 'adcVotes', 'othersVotes', 'registeredVoters', 'accreditedVoters', 'validVotes', 'rejectedVotes', 'totalVotesCast', 'createdAt']) &&
+        data.keys().hasOnly(['action', 'previousStatus', 'newStatus', 'note', 'actorUid', 'actorName', 'electionCategory', 'apcVotes', 'pdpVotes', 'adcVotes', 'othersVotes', 'candidateVotes', 'candidateBreakdown', 'registeredVoters', 'accreditedVoters', 'validVotes', 'rejectedVotes', 'totalVotesCast', 'createdAt']) &&
         data.action is string && data.action.size() <= 64 &&
         data.previousStatus is string && data.previousStatus.size() <= 40 &&
         data.newStatus is string && data.newStatus.size() <= 40 &&
         data.note is string && data.note.size() <= 1000 &&
         data.actorUid is string && data.actorUid.size() <= 128 &&
         data.actorName is string && data.actorName.size() <= 120 &&
+        (!('electionCategory' in data) || data.electionCategory == null || data.electionCategory == '' || isValidElectionCategoryValue(data.electionCategory)) &&
         isValidPartyVotesOptional(data) &&
+        isValidCandidateVoteMap(data) &&
+        isValidCandidateBreakdown(data) &&
         data.registeredVoters is int && data.registeredVoters >= 0 &&
         data.accreditedVoters is int && data.accreditedVoters >= 0 &&
         data.validVotes is int && data.validVotes >= 0 &&
@@ -633,10 +710,14 @@ service cloud.firestore {
         data.createdAt is timestamp && data.createdAt <= request.time;
     }
 
-    function isValidApprovedPuResult(data, puId) {
+    function isValidApprovedPuResult(data, approvedDocId) {
       return data.keys().hasAll(['puId', 'puCode', 'puName', 'lgaId', 'wardId', 'wardName', 'sourceSubmissionId', 'submittedByUid', 'submittedByName', 'approvedByUid', 'approvedByName', 'apcVotes', 'pdpVotes', 'adcVotes', 'othersVotes', 'registeredVoters', 'accreditedVoters', 'validVotes', 'rejectedVotes', 'totalVotesCast', 'approvedAt', 'updatedAt']) &&
-        data.keys().hasOnly(['puId', 'puCode', 'puName', 'lgaId', 'wardId', 'wardName', 'sourceSubmissionId', 'submittedByUid', 'submittedByName', 'approvedByUid', 'approvedByName', 'apcVotes', 'pdpVotes', 'adcVotes', 'othersVotes', 'registeredVoters', 'accreditedVoters', 'validVotes', 'rejectedVotes', 'totalVotesCast', 'approvedAt', 'updatedAt']) &&
-        data.puId == puId &&
+        data.keys().hasOnly(['puId', 'puCode', 'puName', 'lgaId', 'wardId', 'wardName', 'electionCategory', 'sourceSubmissionId', 'submittedByUid', 'submittedByName', 'approvedByUid', 'approvedByName', 'apcVotes', 'pdpVotes', 'adcVotes', 'othersVotes', 'candidateVotes', 'candidateBreakdown', 'registeredVoters', 'accreditedVoters', 'validVotes', 'rejectedVotes', 'totalVotesCast', 'approvedAt', 'updatedAt']) &&
+        data.puId is string && data.puId.size() >= 1 && data.puId.size() <= 128 &&
+        (approvedDocId == data.puId ||
+          approvedDocId == (data.puId + '__HOUSE_OF_REPS') ||
+          ('electionCategory' in data && data.electionCategory is string && approvedDocId == (data.puId + '__' + data.electionCategory))) &&
+        (!('electionCategory' in data) || data.electionCategory == null || data.electionCategory == '' || isValidElectionCategoryValue(data.electionCategory)) &&
         data.puCode is string && data.puCode.size() <= 40 &&
         data.puName is string && data.puName.size() <= 160 &&
         isValidLgaId(data.lgaId) &&
@@ -651,6 +732,8 @@ service cloud.firestore {
         data.pdpVotes is int && data.pdpVotes >= 0 && data.pdpVotes <= 50000 &&
         data.adcVotes is int && data.adcVotes >= 0 && data.adcVotes <= 50000 &&
         data.othersVotes is int && data.othersVotes >= 0 && data.othersVotes <= 50000 &&
+        isValidCandidateVoteMap(data) &&
+        isValidCandidateBreakdown(data) &&
         data.registeredVoters is int && data.registeredVoters >= 0 && data.registeredVoters <= 50000 &&
         data.accreditedVoters is int && data.accreditedVoters >= 0 && data.accreditedVoters <= 50000 &&
         data.validVotes is int && data.validVotes == data.apcVotes + data.pdpVotes + data.adcVotes + data.othersVotes &&
@@ -662,11 +745,12 @@ service cloud.firestore {
 
     function isValidAggregatedResult(data, aggId) {
       return data.keys().hasAll(['scopeType', 'scopeId', 'lgaId', 'wardId', 'label', 'verifiedPuCount', 'apcVotes', 'pdpVotes', 'adcVotes', 'othersVotes', 'registeredVoters', 'accreditedVoters', 'validVotes', 'rejectedVotes', 'totalVotesCast', 'updatedByUid', 'updatedAt']) &&
-        data.keys().hasOnly(['scopeType', 'scopeId', 'lgaId', 'wardId', 'label', 'verifiedPuCount', 'apcVotes', 'pdpVotes', 'adcVotes', 'othersVotes', 'registeredVoters', 'accreditedVoters', 'validVotes', 'rejectedVotes', 'totalVotesCast', 'updatedByUid', 'updatedAt']) &&
+        data.keys().hasOnly(['scopeType', 'scopeId', 'lgaId', 'wardId', 'electionCategory', 'label', 'verifiedPuCount', 'apcVotes', 'pdpVotes', 'adcVotes', 'othersVotes', 'candidateVotes', 'candidateBreakdown', 'registeredVoters', 'accreditedVoters', 'validVotes', 'rejectedVotes', 'totalVotesCast', 'updatedByUid', 'updatedAt']) &&
         data.scopeType in ['WARD', 'LGA', 'CONSTITUENCY'] &&
         data.scopeId is string && data.scopeId.size() <= 128 &&
         data.lgaId is string && data.lgaId.size() <= 32 &&
         data.wardId is string && data.wardId.size() <= 128 &&
+        (!('electionCategory' in data) || data.electionCategory == null || data.electionCategory == '' || isValidElectionCategoryValue(data.electionCategory)) &&
         data.label is string && data.label.size() <= 160 &&
         aggId.size() >= 1 &&
         data.verifiedPuCount is int && data.verifiedPuCount >= 0 &&
@@ -674,6 +758,8 @@ service cloud.firestore {
         data.pdpVotes is int && data.pdpVotes >= 0 &&
         data.adcVotes is int && data.adcVotes >= 0 &&
         data.othersVotes is int && data.othersVotes >= 0 &&
+        isValidCandidateVoteMap(data) &&
+        isValidCandidateBreakdown(data) &&
         data.registeredVoters is int && data.registeredVoters >= 0 &&
         data.accreditedVoters is int && data.accreditedVoters >= 0 &&
         data.validVotes is int && data.validVotes == data.apcVotes + data.pdpVotes + data.adcVotes + data.othersVotes &&
@@ -702,12 +788,16 @@ service cloud.firestore {
 
     function isValidPublicResult(data) {
       return data.keys().hasAll(['puCode', 'puName', 'wardName', 'lgaId', 'registeredVoters', 'accreditedVoters', 'validVotes', 'rejectedVotes', 'totalVotesCast', 'approvedByUid', 'verifiedAt']) &&
-        data.keys().hasOnly(['puCode', 'puName', 'wardName', 'lgaId', 'apcVotes', 'pdpVotes', 'adcVotes', 'othersVotes', 'registeredVoters', 'accreditedVoters', 'validVotes', 'rejectedVotes', 'totalVotesCast', 'approvedByUid', 'verifiedAt']) &&
+        data.keys().hasOnly(['puId', 'puCode', 'puName', 'wardName', 'lgaId', 'electionCategory', 'apcVotes', 'pdpVotes', 'adcVotes', 'othersVotes', 'candidateVotes', 'candidateBreakdown', 'registeredVoters', 'accreditedVoters', 'validVotes', 'rejectedVotes', 'totalVotesCast', 'approvedByUid', 'verifiedAt']) &&
+        (!('puId' in data) || data.puId == null || (data.puId is string && data.puId.size() <= 128)) &&
+        (!('electionCategory' in data) || data.electionCategory == null || data.electionCategory == '' || isValidElectionCategoryValue(data.electionCategory)) &&
         data.puCode is string && data.puCode.size() <= 40 &&
         data.puName is string && data.puName.size() <= 160 &&
         data.wardName is string && data.wardName.size() <= 120 &&
         isValidLgaId(data.lgaId) &&
         isValidPartyVotesOptional(data) &&
+        isValidCandidateVoteMap(data) &&
+        isValidCandidateBreakdown(data) &&
         data.registeredVoters is int && data.registeredVoters >= 0 &&
         data.accreditedVoters is int && data.accreditedVoters >= 0 &&
         data.validVotes is int && data.validVotes >= 0 &&
@@ -1251,6 +1341,16 @@ service cloud.firestore {
       allow delete: if isFullControlAdmin() && isValidId(assetId);
     }
 
+    // --- 3E. PER-CATEGORY CANDIDATE & PARTY SLATES ---
+    match /election_candidates/{candidateId} {
+      allow get, list: if isVerifiedUser() && (isFullControlAdmin() || hasActiveUser());
+      allow create, update: if isFullControlAdmin() && isValidId(candidateId) &&
+        isValidElectionCandidate(incoming()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow delete: if isFullControlAdmin() && isValidId(candidateId);
+    }
+
     // --- 4. WARDS (Controlled Master Dataset) ---
     match /wards/{wardId} {
       allow get: if isVerifiedUser() && isValidId(wardId) && (
@@ -1469,6 +1569,7 @@ service cloud.firestore {
         incoming().verificationStatus in ['DRAFT', 'SUBMITTED', 'DISCREPANCY_DETECTED'] &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
+        (isFullControlAdmin() || isElectionCategoryOpen(submissionCategoryOrDefault(incoming()))) &&
         exists(/databases/$(database)/documents/polling_units/$(incoming().puId)) && (
           isFullControlAdmin() ||
           isLgaAdminFor(incoming().lgaId) ||
@@ -1489,15 +1590,17 @@ service cloud.firestore {
             incoming().verificationStatus in ['UNDER_REVIEW', 'VERIFIED', 'REJECTED', 'REQUIRES_CORRECTION', 'DISCREPANCY_DETECTED', 'CORRECTED'] &&
             (!(incoming().verificationStatus in ['REJECTED', 'REQUIRES_CORRECTION', 'DISCREPANCY_DETECTED']) || incoming().reviewNote.size() >= 3) &&
             incoming().publiclyApproved == existing().publiclyApproved &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['verificationStatus', 'reviewNote', 'reviewedByUid', 'reviewedByName', 'reviewedAt', 'updatedAt'])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['verificationStatus', 'reviewNote', 'reviewedByUid', 'reviewedByName', 'reviewedAt', 'discrepancyFlag', 'discrepancySummary', 'updatedAt'])) ||
           (hasActiveUser() &&
             existing().submittedByUid == request.auth.uid &&
             existing().verificationStatus in ['DRAFT', 'REQUIRES_CORRECTION', 'DISCREPANCY_DETECTED'] &&
             incoming().verificationStatus in ['DRAFT', 'SUBMITTED', 'DISCREPANCY_DETECTED'] &&
             incoming().publiclyApproved == false &&
             incoming().version >= existing().version &&
+            isElectionCategoryOpen(submissionCategoryOrDefault(incoming())) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'electionCategory', 'apcVotes', 'pdpVotes', 'adcVotes', 'othersVotes',
+              'candidateVotes', 'candidateBreakdown',
               'registeredVoters', 'accreditedVoters', 'validVotes', 'rejectedVotes', 'totalVotesCast',
               'bvasStatus', 'bvasNotes', 'submissionNotes', 'ec8aImageBase64', 'ec8aFileName',
               'discrepancyFlag', 'discrepancySummary', 'duplicateOfSubmissionId', 'ocrAssistedReviewNote',
@@ -1527,26 +1630,28 @@ service cloud.firestore {
       }
     }
 
-    // --- 8B. CANONICAL APPROVED PU RESULTS (1 DOC PER PU) ---
-    match /approved_pu_results/{puId} {
-      allow get: if isVerifiedUser() && isValidId(puId) && (
+    // --- 8B. CANONICAL APPROVED PU RESULTS (1 DOC PER PU PER ELECTION CATEGORY) ---
+    match /approved_pu_results/{approvedDocId} {
+      allow get: if isVerifiedUser() && isValidId(approvedDocId) && (
         isFullControlAdmin() ||
         (resource == null && hasActiveUser()) ||
-        (resource != null && canReadInArea(existing().lgaId, existing().wardId, puId, existing().submittedByUid))
+        (resource != null && canReadInArea(existing().lgaId, existing().wardId, existing().puId, existing().submittedByUid))
       );
       allow list: if isVerifiedUser() && (
         isFullControlAdmin() ||
         canReadInArea(existing().lgaId, existing().wardId, existing().puId, existing().submittedByUid)
       );
-      allow create, update: if isVerifiedUser() && isValidId(puId) &&
-        isValidApprovedPuResult(incoming(), puId) &&
+      allow create, update: if isVerifiedUser() && isValidId(approvedDocId) &&
+        isValidApprovedPuResult(incoming(), approvedDocId) &&
         incoming().approvedByUid == request.auth.uid &&
         incoming().submittedByUid != request.auth.uid &&
         incoming().approvedAt <= request.time &&
         incoming().updatedAt == request.time &&
         canVerifyScope(incoming().lgaId, incoming().wardId);
-      allow delete: if isVerifiedUser() && isValidId(puId) &&
-        isFullControlAdmin();
+      allow delete: if isVerifiedUser() && isValidId(approvedDocId) && (
+        isFullControlAdmin() ||
+        (canVerifyScope(existing().lgaId, existing().wardId) && approvedDocId == existing().puId)
+      );
     }
 
     // --- 8C. TRANSACTIONALLY AGGREGATED WARD / LGA / CONSTITUENCY TOTALS ---
@@ -1602,13 +1707,13 @@ service cloud.firestore {
     }
 
     // --- 9. PUBLIC VERIFIED RESULTS (NO PII) ---
-    match /public_results/{puId} {
+    match /public_results/{publicDocId} {
       allow get, list: if isVerifiedUser();
-      allow create, update: if isFullControlAdmin() && isValidId(puId) &&
+      allow create, update: if isFullControlAdmin() && isValidId(publicDocId) &&
         isValidPublicResult(incoming()) &&
         incoming().approvedByUid == request.auth.uid &&
         incoming().verifiedAt == request.time;
-      allow delete: if isFullControlAdmin() && isValidId(puId);
+      allow delete: if isFullControlAdmin() && isValidId(publicDocId);
     }
 
     // --- 10. ELECTION DAY TIMELINE ---

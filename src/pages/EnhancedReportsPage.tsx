@@ -5,6 +5,7 @@ import { ReportsCenterPage } from './ReportsCenterPage';
 import type {
   AgentCheckIn,
   ApprovedPuResult,
+  ElectionCandidate,
   GeneratedReportRecord,
   IncidentReport,
   OfflineQueuedItem,
@@ -27,6 +28,7 @@ interface EnhancedReportsPageProps {
   incidents: IncidentReport[];
   results: ResultSubmission[];
   approvedPuResults: ApprovedPuResult[];
+  electionCandidates?: ElectionCandidate[];
   partyConfigs: Record<PartyCode, PartyConfig | null>;
   tasks: OperationalTask[];
   notes: OperationalNote[];
@@ -121,6 +123,7 @@ export function EnhancedReportsPage(props: EnhancedReportsPageProps) {
           incidents={props.incidents}
           results={props.results}
           approvedPuResults={props.approvedPuResults}
+          electionCandidates={props.electionCandidates}
           partyConfigs={props.partyConfigs}
         />
       </div>

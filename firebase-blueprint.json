@@ -28,6 +28,7 @@
         "whatsappGroupName": { "type": "string", "description": "Official WhatsApp situation room group display name." },
         "whatsappGroupUrl": { "type": "string", "description": "Official WhatsApp group invitation URL." },
         "whatsappGroupEnabled": { "type": "boolean", "description": "Whether the WhatsApp group invite link is active for authenticated users." },
+        "electionCategoryStates": { "type": "object", "description": "Global OPEN/CLOSED operational state map per election category key (PRESIDENTIAL, SENATORIAL, HOUSE_OF_REPS, GOVERNORSHIP, STATE_ASSEMBLY)." },
         "updatedByUid": { "type": "string", "description": "Admin UID who last updated settings." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp." }
       },
@@ -211,6 +212,25 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["assetId", "partyCode", "fileName", "contentType", "fileSizeBytes", "width", "height", "sha256Hash", "binaryData", "uploadedByUid", "uploadedByName", "createdAt"]
+    },
+    "ElectionCandidate": {
+      "title": "ElectionCandidate",
+      "description": "Custom candidate and party slate entry configured per election category by Full Control Admin.",
+      "type": "object",
+      "properties": {
+        "electionCategory": { "type": "string", "enum": ["PRESIDENTIAL", "SENATORIAL", "HOUSE_OF_REPS", "GOVERNORSHIP", "STATE_ASSEMBLY"] },
+        "partyCode": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "partyName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "candidateName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "runningMateName": { "type": "string", "maxLength": 120 },
+        "ballotOrder": { "type": "integer" },
+        "isActive": { "type": "boolean" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["electionCategory", "partyCode", "partyName", "candidateName", "ballotOrder", "isActive", "updatedByUid", "updatedByName", "updatedAt"]
     },
     "Ward": {
       "title": "Ward",
@@ -407,6 +427,8 @@
         "pdpVotes": { "type": "integer" },
         "adcVotes": { "type": "integer" },
         "othersVotes": { "type": "integer" },
+        "candidateVotes": { "type": "object" },
+        "candidateBreakdown": { "type": "array" },
         "registeredVoters": { "type": "integer" },
         "accreditedVoters": { "type": "integer" },
         "validVotes": { "type": "integer" },
@@ -448,10 +470,13 @@
         "note": { "type": "string" },
         "actorUid": { "type": "string" },
         "actorName": { "type": "string" },
+        "electionCategory": { "type": "string" },
         "apcVotes": { "type": "integer" },
         "pdpVotes": { "type": "integer" },
         "adcVotes": { "type": "integer" },
         "othersVotes": { "type": "integer" },
+        "candidateVotes": { "type": "object" },
+        "candidateBreakdown": { "type": "array" },
         "registeredVoters": { "type": "integer" },
         "accreditedVoters": { "type": "integer" },
         "validVotes": { "type": "integer" },
@@ -463,7 +488,7 @@
     },
     "ApprovedPuResult": {
       "title": "ApprovedPuResult",
-      "description": "Canonical FDMIS Internally Verified polling unit result (1 document per PU, source of truth preventing double-counting).",
+      "description": "Canonical FDMIS Internally Verified polling unit result (1 document per PU per election category, source of truth preventing double-counting).",
       "type": "object",
       "properties": {
         "puId": { "type": "string" },
@@ -472,6 +497,7 @@
         "lgaId": { "type": "string", "enum": ["funtua", "dandume"] },
         "wardId": { "type": "string" },
         "wardName": { "type": "string" },
+        "electionCategory": { "type": "string" },
         "sourceSubmissionId": { "type": "string" },
         "submittedByUid": { "type": "string" },
         "submittedByName": { "type": "string" },
@@ -481,6 +507,8 @@
         "pdpVotes": { "type": "integer" },
         "adcVotes": { "type": "integer" },
         "othersVotes": { "type": "integer" },
+        "candidateVotes": { "type": "object" },
+        "candidateBreakdown": { "type": "array" },
         "registeredVoters": { "type": "integer" },
         "accreditedVoters": { "type": "integer" },
         "validVotes": { "type": "integer" },
@@ -493,19 +521,22 @@
     },
     "AggregatedResult": {
       "title": "AggregatedResult",
-      "description": "Automatically maintained Ward, LGA, and Constituency result aggregation updated transactionally on approval/correction.",
+      "description": "Automatically maintained Ward, LGA, and Constituency result aggregation per election category updated transactionally on approval/correction.",
       "type": "object",
       "properties": {
         "scopeType": { "type": "string", "enum": ["WARD", "LGA", "CONSTITUENCY"] },
         "scopeId": { "type": "string" },
         "lgaId": { "type": "string" },
         "wardId": { "type": "string" },
+        "electionCategory": { "type": "string" },
         "label": { "type": "string" },
         "verifiedPuCount": { "type": "integer" },
         "apcVotes": { "type": "integer" },
         "pdpVotes": { "type": "integer" },
         "adcVotes": { "type": "integer" },
         "othersVotes": { "type": "integer" },
+        "candidateVotes": { "type": "object" },
+        "candidateBreakdown": { "type": "array" },
         "registeredVoters": { "type": "integer" },
         "accreditedVoters": { "type": "integer" },
         "validVotes": { "type": "integer" },
@@ -541,14 +572,18 @@
       "description": "Sanitized publicly approved polling unit summary containing zero PII or internal notes.",
       "type": "object",
       "properties": {
+        "puId": { "type": "string" },
         "puCode": { "type": "string" },
         "puName": { "type": "string" },
         "wardName": { "type": "string" },
         "lgaId": { "type": "string", "enum": ["funtua", "dandume"] },
+        "electionCategory": { "type": "string" },
         "apcVotes": { "type": "integer" },
         "pdpVotes": { "type": "integer" },
         "adcVotes": { "type": "integer" },
         "othersVotes": { "type": "integer" },
+        "candidateVotes": { "type": "object" },
+        "candidateBreakdown": { "type": "array" },
         "registeredVoters": { "type": "integer" },
         "accreditedVoters": { "type": "integer" },
         "validVotes": { "type": "integer" },
@@ -945,6 +980,10 @@
       "schema": { "$ref": "#/entities/PartyLogoAsset" },
       "description": "Persistent binary media objects for uploaded political party logos linked from party_configs."
     },
+    "/election_candidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/ElectionCandidate" },
+      "description": "Per-category custom party and candidate slates managed by Full Control Admin."
+    },
     "/wards/{wardId}": {
       "schema": { "$ref": "#/entities/Ward" },
       "description": "Official electoral wards in Funtua and Dandume LGAs."
@@ -975,27 +1014,27 @@
     },
     "/result_submissions/{resultId}": {
       "schema": { "$ref": "#/entities/ResultSubmission" },
-      "description": "Polling unit result, 4-party votes, BVAS accreditation, and EC8A submissions."
+      "description": "Polling unit result, party/candidate votes, BVAS accreditation, and EC8A submissions."
     },
     "/result_submissions/{resultId}/history/{historyId}": {
       "schema": { "$ref": "#/entities/ResultHistoryEntry" },
       "description": "Immutable submission and verification history."
     },
-    "/approved_pu_results/{puId}": {
+    "/approved_pu_results/{approvedDocId}": {
       "schema": { "$ref": "#/entities/ApprovedPuResult" },
-      "description": "Canonical FDMIS Internally Verified polling unit results (1 per PU)."
+      "description": "Canonical FDMIS Internally Verified polling unit results (1 per PU per election category)."
     },
     "/aggregated_results/{aggId}": {
       "schema": { "$ref": "#/entities/AggregatedResult" },
-      "description": "Auto-calculated Ward, LGA, and Constituency totals from approved results."
+      "description": "Auto-calculated Ward, LGA, and Constituency totals per election category from approved results."
     },
     "/report_attachments/{attachmentId}": {
       "schema": { "$ref": "#/entities/ReportAttachment" },
       "description": "Protected report photo and evidence attachments."
     },
-    "/public_results/{puId}": {
+    "/public_results/{publicDocId}": {
       "schema": { "$ref": "#/entities/PublicVerifiedResult" },
-      "description": "Publicly approved verified polling unit results without PII."
+      "description": "Publicly approved verified polling unit results per category without PII."
     },
     "/timeline_events/{eventId}": {
       "schema": { "$ref": "#/entities/TimelineEvent" },

@@ -4,6 +4,8 @@ import { EmptyState } from '../components/EmptyState';
 import { PartyLogo } from '../components/PartyLogo';
 import { ResultBarChart } from '../components/ResultBarChart';
 import {
+  ELECTION_CATEGORY_META,
+  ELECTION_STAGES,
   FIXED_PARTY_MAP,
   LGA_DEFINITIONS,
   PU_STATUS_META,
@@ -12,10 +14,14 @@ import {
   VerificationStatus,
   formatFirestoreTime,
   getAuthorizedLgas,
+  getElectionCategoryLabel,
   isIncidentActive,
   isPuReporting,
+  normalizeElectionCategory,
   type AgentCheckIn,
   type ApprovedPuResult,
+  type ElectionCandidate,
+  type ElectionCategoryKey,
   type IncidentReport,
   type LgaId,
   type PartyCode,
@@ -48,6 +54,7 @@ interface ReportsCenterPageProps {
   incidents: IncidentReport[];
   results: ResultSubmission[];
   approvedPuResults: ApprovedPuResult[];
+  electionCandidates?: ElectionCandidate[];
   partyConfigs: Record<PartyCode, PartyConfig | null>;
 }
 
@@ -78,13 +85,23 @@ export function ReportsCenterPage({
   incidents,
   results,
   approvedPuResults,
+  electionCandidates = [],
   partyConfigs,
 }: ReportsCenterPageProps) {
   const authorizedLgas = getAuthorizedLgas(user);
 
   const [reportType, setReportType] = useState<ReportType>('VERIFIED_PARTY_SUMMARY');
+  const [selectedCategory, setSelectedCategory] = useState<ElectionCategoryKey>('HOUSE_OF_REPS');
   const [lgaFilter, setLgaFilter] = useState<'all' | LgaId>('all');
   const [wardFilter, setWardFilter] = useState<string>('all');
+
+  const categoryCandidates = useMemo(
+    () =>
+      electionCandidates.filter(
+        (c) => c.electionCategory === selectedCategory && c.isActive !== false
+      ),
+    [electionCandidates, selectedCategory]
+  );
 
   const wardsInScope = useMemo(
     () => wards.filter((w) => lgaFilter === 'all' || w.lgaId === lgaFilter),
@@ -92,23 +109,24 @@ export function ReportsCenterPage({
   );
 
   const scopeLabel = useMemo(() => {
+    let base: string;
     if (wardFilter !== 'all') {
       const w = wards.find((item) => item.id === wardFilter);
-      if (w) return `${w.name} Ward (${LGA_DEFINITIONS[w.lgaId]?.shortName})`;
+      base = w ? `${w.name} Ward (${LGA_DEFINITIONS[w.lgaId]?.shortName})` : wardFilter;
+    } else if (lgaFilter !== 'all') {
+      base = LGA_DEFINITIONS[lgaFilter].displayName;
+    } else if (user.role === UserRole.WARD_COORDINATOR && wards[0]) {
+      base = `${wards[0].name} Ward`;
+    } else if (user.role === UserRole.VERIFICATION_OFFICER && user.assignedWardId && wards[0]) {
+      base = `${wards[0].name} Ward`;
+    } else {
+      base =
+        authorizedLgas.length > 1
+          ? 'Funtua & Dandume Federal Constituency'
+          : LGA_DEFINITIONS[authorizedLgas[0] || 'funtua'].displayName;
     }
-    if (lgaFilter !== 'all') {
-      return LGA_DEFINITIONS[lgaFilter].displayName;
-    }
-    if (user.role === UserRole.WARD_COORDINATOR && wards[0]) {
-      return `${wards[0].name} Ward`;
-    }
-    if (user.role === UserRole.VERIFICATION_OFFICER && user.assignedWardId && wards[0]) {
-      return `${wards[0].name} Ward`;
-    }
-    return authorizedLgas.length > 1
-      ? 'Funtua & Dandume Federal Constituency'
-      : LGA_DEFINITIONS[authorizedLgas[0] || 'funtua'].displayName;
-  }, [wardFilter, lgaFilter, wards, user.role, user.assignedWardId, authorizedLgas]);
+    return `${base} · ${getElectionCategoryLabel(selectedCategory)}`;
+  }, [wardFilter, lgaFilter, wards, user.role, user.assignedWardId, authorizedLgas, selectedCategory]);
 
   const scopedPus = useMemo(
     () =>
@@ -134,15 +152,16 @@ export function ReportsCenterPage({
     () =>
       results.filter(
         (r) =>
+          normalizeElectionCategory(r.electionCategory) === selectedCategory &&
           (lgaFilter === 'all' || r.lgaId === lgaFilter) &&
           (wardFilter === 'all' || r.wardId === wardFilter)
       ),
-    [results, lgaFilter, wardFilter]
+    [results, selectedCategory, lgaFilter, wardFilter]
   );
 
   const canonicalApproved = useMemo(
-    () => getCanonicalApprovedPuResults(approvedPuResults, results),
-    [approvedPuResults, results]
+    () => getCanonicalApprovedPuResults(approvedPuResults, results, selectedCategory),
+    [approvedPuResults, results, selectedCategory]
   );
 
   const scopedApproved = useMemo(
@@ -168,11 +187,13 @@ export function ReportsCenterPage({
     const pendingCount = scopedResults.filter(
       (r) =>
         r.verificationStatus === VerificationStatus.SUBMITTED ||
-        r.verificationStatus === VerificationStatus.UNDER_REVIEW
+        r.verificationStatus === VerificationStatus.PENDING_VERIFICATION ||
+        r.verificationStatus === VerificationStatus.UNDER_REVIEW ||
+        r.verificationStatus === VerificationStatus.DISCREPANCY_DETECTED
     ).length;
 
-    return summarizeVoteTotals(scopedApproved, expected, pendingCount);
-  }, [scopedPus.length, lgaFilter, authorizedLgas, scopedResults, scopedApproved]);
+    return summarizeVoteTotals(scopedApproved, expected, pendingCount, categoryCandidates);
+  }, [scopedPus.length, lgaFilter, authorizedLgas, scopedResults, scopedApproved, categoryCandidates]);
 
   const reportTable = useMemo(() => {
     const checkInByPu = new Map<string, AgentCheckIn>();
@@ -186,30 +207,41 @@ export function ReportsCenterPage({
           (lgaFilter === 'all' || w.lgaId === lgaFilter) &&
           (wardFilter === 'all' || w.id === wardFilter)
       );
+      const useCustomCandColumns = categoryCandidates.length > 0;
       const headers = [
         'Ward',
         'LGA',
         'Verified PUs',
         'Expected PUs',
-        'APC',
-        'PDP',
-        'ADC',
-        'OTHERS',
+        ...(useCustomCandColumns
+          ? categoryCandidates.map((c) => `${c.partyCode} (${c.candidateName})`)
+          : ['APC', 'PDP', 'ADC', 'OTHERS']),
         'Valid Votes',
         'Rejected',
         'Total Cast',
       ];
       const rows: (string | number)[][] = filteredWards.map((w) => {
-        const summary = buildWardSummary(w, canonicalApproved, pollingUnits, results);
+        const summary = buildWardSummary(
+          w,
+          canonicalApproved,
+          pollingUnits,
+          results,
+          selectedCategory,
+          categoryCandidates
+        );
+        const voteCells = useCustomCandColumns
+          ? categoryCandidates.map(
+              (c) =>
+                summary.candidateStandings.find((x) => x.candidateId === c.id)?.votes ?? 0
+            )
+          : [summary.apcVotes, summary.pdpVotes, summary.adcVotes, summary.othersVotes];
+
         return [
           w.name,
           LGA_DEFINITIONS[w.lgaId]?.shortName || w.lgaId,
           summary.verifiedPuCount,
           summary.expectedPuCount,
-          summary.apcVotes,
-          summary.pdpVotes,
-          summary.adcVotes,
-          summary.othersVotes,
+          ...voteCells,
           summary.validVotes,
           summary.rejectedVotes,
           summary.totalVotesCast,
@@ -217,6 +249,18 @@ export function ReportsCenterPage({
       });
 
       if (rows.length > 1 || (rows.length === 0 && scopedApproved.length > 0)) {
+        const totalVoteCells = useCustomCandColumns
+          ? categoryCandidates.map(
+              (c) =>
+                scopedPartySummary.candidateStandings.find((x) => x.candidateId === c.id)
+                  ?.votes ?? 0
+            )
+          : [
+              scopedPartySummary.apcVotes,
+              scopedPartySummary.pdpVotes,
+              scopedPartySummary.adcVotes,
+              scopedPartySummary.othersVotes,
+            ];
         rows.push([
           `TOTAL (${scopeLabel})`,
           lgaFilter === 'all'
@@ -226,10 +270,7 @@ export function ReportsCenterPage({
             : LGA_DEFINITIONS[lgaFilter].shortName,
           scopedPartySummary.verifiedPuCount,
           scopedPartySummary.expectedPuCount,
-          scopedPartySummary.apcVotes,
-          scopedPartySummary.pdpVotes,
-          scopedPartySummary.adcVotes,
-          scopedPartySummary.othersVotes,
+          ...totalVoteCells,
           scopedPartySummary.validVotes,
           scopedPartySummary.rejectedVotes,
           scopedPartySummary.totalVotesCast,
@@ -332,10 +373,8 @@ export function ReportsCenterPage({
         'PU Code',
         'Polling Unit',
         'Ward',
-        'APC',
-        'PDP',
-        'ADC',
-        'OTHERS',
+        'Election Category',
+        'Candidate / Party Tallies',
         'Registered',
         'Accredited',
         'Valid Votes',
@@ -348,10 +387,10 @@ export function ReportsCenterPage({
         res.puCode,
         res.puName,
         res.wardName,
-        res.apcVotes ?? 0,
-        res.pdpVotes ?? 0,
-        res.adcVotes ?? 0,
-        res.othersVotes ?? 0,
+        getElectionCategoryLabel(res.electionCategory),
+        Array.isArray(res.candidateBreakdown) && res.candidateBreakdown.length > 0
+          ? res.candidateBreakdown.map((b) => `${b.partyCode}: ${b.votes}`).join(' · ')
+          : `APC: ${res.apcVotes ?? 0} · PDP: ${res.pdpVotes ?? 0} · ADC: ${res.adcVotes ?? 0} · OTH: ${res.othersVotes ?? 0}`,
         res.registeredVoters,
         res.accreditedVoters,
         res.validVotes,
@@ -415,6 +454,8 @@ export function ReportsCenterPage({
     };
   }, [
     reportType,
+    selectedCategory,
+    categoryCandidates,
     scopedPus,
     scopedIncidents,
     scopedResults,
@@ -485,7 +526,7 @@ export function ReportsCenterPage({
           </div>
         </div>
 
-        <div className="grid gap-3 sm:grid-cols-3">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <label htmlFor="rep-type" className="block text-xs font-medium text-slate-700">
               Report Type
@@ -494,12 +535,34 @@ export function ReportsCenterPage({
               id="rep-type"
               value={reportType}
               onChange={(e) => setReportType(e.target.value as ReportType)}
-              className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm"
+              className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm"
             >
               {(Object.keys(REPORT_LABELS) as ReportType[]).map((key) => (
                 <option key={key} value={key}>
                   {REPORT_LABELS[key]}
                 </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label htmlFor="rep-category" className="block text-xs font-medium text-slate-700">
+              Election Category
+            </label>
+            <select
+              id="rep-category"
+              value={selectedCategory}
+              onChange={(e) => setSelectedCategory(e.target.value as ElectionCategoryKey)}
+              className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm"
+            >
+              {ELECTION_STAGES.map((stage) => (
+                <optgroup key={stage.key} label={`${stage.shortLabel}: ${stage.label}`}>
+                  {stage.categories.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {ELECTION_CATEGORY_META[cat].label}
+                    </option>
+                  ))}
+                </optgroup>
               ))}
             </select>
           </div>
@@ -516,7 +579,7 @@ export function ReportsCenterPage({
                   setLgaFilter(e.target.value as 'all' | LgaId);
                   setWardFilter('all');
                 }}
-                className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm"
+                className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm"
               >
                 <option value="all">All Constituency LGAs</option>
                 <option value="funtua">Funtua LGA (20-14)</option>
@@ -533,7 +596,7 @@ export function ReportsCenterPage({
               id="rep-ward"
               value={wardFilter}
               onChange={(e) => setWardFilter(e.target.value)}
-              className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm"
+              className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm"
             >
               <option value="all">All Wards ({wardsInScope.length})</option>
               {wardsInScope.map((w) => (

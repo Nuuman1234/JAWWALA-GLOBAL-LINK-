@@ -17,10 +17,16 @@ import {
   PuOperationalStatus,
   VerificationStatus,
   canManageTestData,
+  getAggregatedResultDocId,
+  getApprovedPuDocId,
+  getElectionCategoryLabel,
+  normalizeElectionCategory,
   type AgentCheckIn,
   type AggregatedResult,
   type ApprovedPuResult,
+  type CandidateVoteBreakdownEntry,
   type DeletionTombstone,
+  type ElectionCategoryKey,
   type GeneratedReportRecord,
   type IncidentReport,
   type LgaId,
@@ -237,17 +243,33 @@ export async function deleteSelectedTestData(
 
   // Include approved PU results either explicitly selected or derived from deleted submissions
   const approvedIdSet = new Set(selection.approvedPuResultIds);
+  const deletedPuIds = new Set<string>();
+  const recordApprovedPuId = (docId: string) => {
+    const matchedApr = context.approvedPuResults.find((a) => a.id === docId || a.puId === docId);
+    if (matchedApr?.puId) deletedPuIds.add(matchedApr.puId);
+    else if (!docId.includes('__')) deletedPuIds.add(docId);
+    else deletedPuIds.add(docId.split('__')[0]);
+  };
+  selection.approvedPuResultIds.forEach(recordApprovedPuId);
+
   context.approvedPuResults.forEach((apr) => {
     if (resultIdSet.has(apr.sourceSubmissionId)) {
-      approvedIdSet.add(apr.puId);
+      approvedIdSet.add(apr.id || getApprovedPuDocId(apr.puId, apr.electionCategory));
+      deletedPuIds.add(apr.puId);
     }
   });
   context.results.forEach((res) => {
     if (resultIdSet.has(res.id)) {
+      const catKey = normalizeElectionCategory(res.electionCategory);
+      const compositeId = getApprovedPuDocId(res.puId, catKey);
       const linkedApproved = context.approvedPuResults.find(
-        (a) => a.puId === res.puId && a.sourceSubmissionId === res.id
+        (a) =>
+          a.sourceSubmissionId === res.id ||
+          (a.puId === res.puId && normalizeElectionCategory(a.electionCategory) === catKey)
       );
-      if (linkedApproved) approvedIdSet.add(linkedApproved.puId);
+      if (linkedApproved) {
+        approvedIdSet.add(linkedApproved.id || compositeId);
+      }
     }
   });
 
@@ -259,6 +281,8 @@ export async function deleteSelectedTestData(
         const src = String(d.data()?.sourceSubmissionId || '');
         if (resultIdSet.has(src)) {
           approvedIdSet.add(d.id);
+          const pId = String(d.data()?.puId || '');
+          if (pId) deletedPuIds.add(pId);
         }
       });
     } catch {
@@ -266,7 +290,6 @@ export async function deleteSelectedTestData(
     }
   }
 
-  const deletedPuIds = new Set<string>(approvedIdSet);
   context.results.forEach((r) => {
     if (resultIdSet.has(r.id)) deletedPuIds.add(r.puId);
   });
@@ -341,9 +364,9 @@ export async function deleteSelectedTestData(
 
   // 1. Atomically reverse approved_pu_results, public_results, and aggregated_results deltas
   let deletedApprovedCount = 0;
-  for (const puId of approvedIdSet) {
-    const approvedRef = doc(db, 'approved_pu_results', puId);
-    const publicRef = doc(db, 'public_results', puId);
+  for (const approvedDocId of approvedIdSet) {
+    const approvedRef = doc(db, 'approved_pu_results', approvedDocId);
+    const publicRef = doc(db, 'public_results', approvedDocId);
 
     try {
       await runTransaction(db, async (tx) => {
@@ -354,24 +377,33 @@ export async function deleteSelectedTestData(
           id: approvedSnap.id,
           ...(approvedSnap.data() as Omit<ApprovedPuResult, 'id'>),
         };
+        const catKey = normalizeElectionCategory(existingApproved.electionCategory);
         const delta = computeAggregationDelta(existingApproved, null);
 
-        const wardAggId = `ward_${existingApproved.wardId}`;
-        const lgaAggId = `lga_${existingApproved.lgaId}`;
-        const constAggId = 'constituency_all';
+        const wardAggId = getAggregatedResultDocId(catKey, 'WARD', existingApproved.wardId);
+        const lgaAggId = getAggregatedResultDocId(catKey, 'LGA', existingApproved.lgaId);
+        const constAggId = getAggregatedResultDocId(catKey, 'CONSTITUENCY', 'all');
 
         const wardAggRef = doc(db, 'aggregated_results', wardAggId);
         const lgaAggRef = doc(db, 'aggregated_results', lgaAggId);
         const constAggRef = doc(db, 'aggregated_results', constAggId);
-        const [publicSnap, wardAggSnap, lgaAggSnap, constAggSnap] = await Promise.all([
-          tx.get(publicRef),
-          tx.get(wardAggRef),
-          tx.get(lgaAggRef),
-          tx.get(constAggRef),
-        ]);
+        const legacyPublicRef =
+          catKey === 'HOUSE_OF_REPS' && existingApproved.puId !== approvedDocId
+            ? doc(db, 'public_results', existingApproved.puId)
+            : null;
+
+        const [publicSnap, legacyPublicSnap, wardAggSnap, lgaAggSnap, constAggSnap] =
+          await Promise.all([
+            tx.get(publicRef),
+            legacyPublicRef ? tx.get(legacyPublicRef) : Promise.resolve(null),
+            tx.get(wardAggRef),
+            tx.get(lgaAggRef),
+            tx.get(constAggRef),
+          ]);
 
         tx.delete(approvedRef);
         if (publicSnap.exists()) tx.delete(publicRef);
+        if (legacyPublicRef && legacyPublicSnap?.exists()) tx.delete(legacyPublicRef);
 
         if (wardAggSnap.exists()) {
           const existingWardAgg = {
@@ -387,6 +419,7 @@ export async function deleteSelectedTestData(
               lgaId: existingApproved.lgaId,
               wardId: existingApproved.wardId,
               label: existingApproved.wardName,
+              electionCategory: catKey,
               actorUid: uid,
             },
             delta
@@ -412,6 +445,7 @@ export async function deleteSelectedTestData(
               lgaId: existingApproved.lgaId,
               wardId: '',
               label: LGA_DEFINITIONS[existingApproved.lgaId]?.displayName || existingApproved.lgaId,
+              electionCategory: catKey,
               actorUid: uid,
             },
             delta
@@ -436,7 +470,8 @@ export async function deleteSelectedTestData(
               scopeId: 'all',
               lgaId: 'all',
               wardId: '',
-              label: 'Funtua–Dandume Federal Constituency',
+              label: `${getElectionCategoryLabel(catKey, true)} · Funtua–Dandume`,
+              electionCategory: catKey,
               actorUid: uid,
             },
             delta
@@ -451,7 +486,7 @@ export async function deleteSelectedTestData(
         deletedApprovedCount += 1;
       });
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `approved_pu_results/${puId}`);
+      handleFirestoreError(error, OperationType.DELETE, `approved_pu_results/${approvedDocId}`);
     }
   }
 
@@ -701,20 +736,22 @@ export async function scanDataIntegrity(
     pollingUnits: PollingUnit[];
   }
 ): Promise<DataIntegrityScanReport> {
-  const byPu = new Map<string, ResultSubmission[]>();
+  const byPuCategory = new Map<string, ResultSubmission[]>();
   context.results.forEach((r) => {
     if (r.verificationStatus === VerificationStatus.REJECTED) return;
-    const list = byPu.get(r.puId) || [];
+    const key = getApprovedPuDocId(r.puId, r.electionCategory);
+    const list = byPuCategory.get(key) || [];
     list.push(r);
-    byPu.set(r.puId, list);
+    byPuCategory.set(key, list);
   });
 
   const duplicateActiveResultGroups: DataIntegrityScanReport['duplicateActiveResultGroups'] = [];
-  byPu.forEach((list, puId) => {
+  byPuCategory.forEach((list) => {
     if (list.length > 1) {
+      const catLabel = getElectionCategoryLabel(list[0].electionCategory, true);
       duplicateActiveResultGroups.push({
-        puId,
-        puCode: list[0].puCode,
+        puId: list[0].puId,
+        puCode: `${list[0].puCode} (${catLabel})`,
         submissionIds: list.map((x) => x.id),
       });
     }
@@ -729,25 +766,40 @@ export async function scanDataIntegrity(
     .filter((att) => !validReportIds.has(att.reportId))
     .map((att) => att.id);
 
-  // Check aggregate drift vs canonical approved_pu_results
+  // Check aggregate drift vs canonical approved_pu_results grouped by election category
   const aggregateDriftDetails: string[] = [];
   try {
     const aggSnap = await getDocs(collection(db, 'aggregated_results'));
-    const constDoc = aggSnap.docs.find((d) => d.id === 'constituency_all');
-    const canonicalVotes = context.approvedPuResults.reduce((s, r) => s + Number(r.totalVotesCast || 0), 0);
-    const canonicalCount = context.approvedPuResults.length;
-    if (constDoc) {
-      const data = constDoc.data() as Partial<AggregatedResult>;
-      if (Number(data.verifiedPuCount || 0) !== canonicalCount || Number(data.totalVotesCast || 0) !== canonicalVotes) {
+    const approvedByCategory = new Map<ElectionCategoryKey, ApprovedPuResult[]>();
+    context.approvedPuResults.forEach((apr) => {
+      const catKey = normalizeElectionCategory(apr.electionCategory);
+      const list = approvedByCategory.get(catKey) || [];
+      list.push(apr);
+      approvedByCategory.set(catKey, list);
+    });
+
+    approvedByCategory.forEach((records, catKey) => {
+      const expectedBucketId = getAggregatedResultDocId(catKey, 'CONSTITUENCY', 'all');
+      const constDoc =
+        aggSnap.docs.find((d) => d.id === expectedBucketId) ||
+        (catKey === 'HOUSE_OF_REPS'
+          ? aggSnap.docs.find((d) => d.id === 'constituency_all')
+          : undefined);
+      const canonicalVotes = records.reduce((s, r) => s + Number(r.totalVotesCast || 0), 0);
+      const canonicalCount = records.length;
+      if (constDoc) {
+        const data = constDoc.data() as Partial<AggregatedResult>;
+        if (Number(data.verifiedPuCount || 0) !== canonicalCount || Number(data.totalVotesCast || 0) !== canonicalVotes) {
+          aggregateDriftDetails.push(
+            `${getElectionCategoryLabel(catKey, true)} aggregate shows ${data.verifiedPuCount ?? 0} PU(s) / ${data.totalVotesCast ?? 0} cast votes vs ${canonicalCount} canonical approved PU(s) / ${canonicalVotes} cast votes.`
+          );
+        }
+      } else if (canonicalCount > 0) {
         aggregateDriftDetails.push(
-          `Constituency aggregate shows ${data.verifiedPuCount ?? 0} PU(s) / ${data.totalVotesCast ?? 0} cast votes vs ${canonicalCount} canonical approved PU(s) / ${canonicalVotes} cast votes.`
+          `${getElectionCategoryLabel(catKey, true)} constituency aggregate document is missing while ${canonicalCount} canonical approved PU result(s) exist.`
         );
       }
-    } else if (canonicalCount > 0) {
-      aggregateDriftDetails.push(
-        `Constituency aggregate document is missing while ${canonicalCount} canonical approved PU result(s) exist.`
-      );
-    }
+    });
   } catch {
     // Ignore if unavailable offline
   }
@@ -778,8 +830,8 @@ export async function scanDataIntegrity(
 }
 
 /**
- * Rebuilds aggregated_results strictly from canonical approved_pu_results so totals
- * are 100% mathematically consistent after deletions or repairs. Never deletes valid data.
+ * Rebuilds aggregated_results strictly from canonical approved_pu_results per election category
+ * so totals are 100% mathematically consistent after deletions or repairs. Never deletes valid data.
  */
 export async function rebuildAggregatedResultsFromCanonical(
   actor: UserAccount
@@ -803,7 +855,14 @@ export async function rebuildAggregatedResultsFromCanonical(
 
   const addRecordToBucket = (
     bucketId: string,
-    meta: { scopeType: 'WARD' | 'LGA' | 'CONSTITUENCY'; scopeId: string; lgaId: string; wardId: string; label: string },
+    meta: {
+      scopeType: 'WARD' | 'LGA' | 'CONSTITUENCY';
+      scopeId: string;
+      lgaId: string;
+      wardId: string;
+      label: string;
+      electionCategory: ElectionCategoryKey;
+    },
     rec: ApprovedPuResult
   ) => {
     const cur = buckets.get(bucketId) || {
@@ -811,12 +870,15 @@ export async function rebuildAggregatedResultsFromCanonical(
       scopeId: meta.scopeId,
       lgaId: meta.lgaId,
       wardId: meta.wardId,
+      electionCategory: meta.electionCategory,
       label: meta.label,
       verifiedPuCount: 0,
       apcVotes: 0,
       pdpVotes: 0,
       adcVotes: 0,
       othersVotes: 0,
+      candidateVotes: {},
+      candidateBreakdown: [],
       registeredVoters: 0,
       accreditedVoters: 0,
       validVotes: 0,
@@ -834,34 +896,67 @@ export async function rebuildAggregatedResultsFromCanonical(
     cur.validVotes += Number(rec.validVotes || 0);
     cur.rejectedVotes += Number(rec.rejectedVotes || 0);
     cur.totalVotesCast += Number(rec.totalVotesCast || 0);
+
+    if (rec.candidateVotes) {
+      const nextCand = { ...(cur.candidateVotes || {}) };
+      Object.entries(rec.candidateVotes).forEach(([cid, v]) => {
+        nextCand[cid] = (nextCand[cid] || 0) + Math.max(0, Number(v) || 0);
+      });
+      cur.candidateVotes = nextCand;
+    }
+
+    if (Array.isArray(rec.candidateBreakdown) && rec.candidateBreakdown.length > 0) {
+      const bMap = new Map<string, CandidateVoteBreakdownEntry>();
+      (cur.candidateBreakdown || []).forEach((b) => bMap.set(b.candidateId, { ...b }));
+      rec.candidateBreakdown.forEach((b) => {
+        const existing = bMap.get(b.candidateId);
+        if (existing) {
+          existing.votes += Math.max(0, Number(b.votes) || 0);
+        } else {
+          bMap.set(b.candidateId, { ...b, votes: Math.max(0, Number(b.votes) || 0) });
+        }
+      });
+      cur.candidateBreakdown = Array.from(bMap.values());
+    }
+
     buckets.set(bucketId, cur);
   };
 
   approved.forEach((rec) => {
+    const catKey = normalizeElectionCategory(rec.electionCategory);
     addRecordToBucket(
-      `ward_${rec.wardId}`,
-      { scopeType: 'WARD', scopeId: rec.wardId, lgaId: rec.lgaId, wardId: rec.wardId, label: rec.wardName },
+      getAggregatedResultDocId(catKey, 'WARD', rec.wardId),
+      {
+        scopeType: 'WARD',
+        scopeId: rec.wardId,
+        lgaId: rec.lgaId,
+        wardId: rec.wardId,
+        label: rec.wardName,
+        electionCategory: catKey,
+      },
       rec
     );
     addRecordToBucket(
-      `lga_${rec.lgaId}`,
+      getAggregatedResultDocId(catKey, 'LGA', rec.lgaId),
       {
         scopeType: 'LGA',
         scopeId: rec.lgaId,
         lgaId: rec.lgaId,
         wardId: '',
         label: LGA_DEFINITIONS[rec.lgaId as LgaId]?.displayName || rec.lgaId,
+        electionCategory: catKey,
       },
       rec
     );
     addRecordToBucket(
-      'constituency_all',
+      getAggregatedResultDocId(catKey, 'CONSTITUENCY', 'all'),
       {
         scopeType: 'CONSTITUENCY',
         scopeId: 'all',
         lgaId: 'all',
         wardId: '',
-        label: 'Funtua–Dandume Federal Constituency',
+        label: `${getElectionCategoryLabel(catKey, true)} · Funtua–Dandume`,
+        electionCategory: catKey,
       },
       rec
     );
@@ -874,8 +969,15 @@ export async function rebuildAggregatedResultsFromCanonical(
     }
   });
   buckets.forEach((val, bucketId) => {
+    const cleaned = { ...val } as Record<string, unknown>;
+    if (!val.candidateVotes || Object.keys(val.candidateVotes).length === 0) {
+      delete cleaned.candidateVotes;
+    }
+    if (!val.candidateBreakdown || val.candidateBreakdown.length === 0) {
+      delete cleaned.candidateBreakdown;
+    }
     batch.set(doc(db, 'aggregated_results', bucketId), {
-      ...val,
+      ...cleaned,
       updatedAt: serverTimestamp(),
     });
   });
@@ -893,8 +995,8 @@ export async function rebuildAggregatedResultsFromCanonical(
     actorRole: actor.role,
     action: 'AGGREGATES_RECONCILED',
     affectedEntity: 'aggregated_results',
-    affectedId: 'constituency_all',
-    details: `Reconciled ${buckets.size} aggregate bucket(s) from ${approved.length} canonical approved PU result(s).`,
+    affectedId: 'per_category_all',
+    details: `Reconciled ${buckets.size} category-scoped aggregate bucket(s) from ${approved.length} canonical approved PU result(s).`,
     createdAt: serverTimestamp(),
   });
 

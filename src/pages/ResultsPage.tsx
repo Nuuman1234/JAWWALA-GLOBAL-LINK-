@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -11,6 +11,7 @@ import {
   Save,
   Send,
   ShieldAlert,
+  Unlock,
   X,
 } from 'lucide-react';
 import { EmptyState } from '../components/EmptyState';
@@ -19,13 +20,22 @@ import { ResultBarChart } from '../components/ResultBarChart';
 import { OfflineSyncBadge, VerificationStatusBadge } from '../components/StatusBadge';
 import {
   BVAS_STATUS_OPTIONS,
-  ELECTION_CATEGORY_OPTIONS,
+  ELECTION_CATEGORY_KEYS,
+  ELECTION_CATEGORY_META,
+  ELECTION_STAGES,
   FIXED_PARTIES,
   LGA_DEFINITIONS,
   UserRole,
   VerificationStatus,
   formatFirestoreTime,
+  getElectionCategoryLabel,
+  isElectionCategoryOpen,
+  normalizeElectionCategory,
   type ApprovedPuResult,
+  type CandidateVoteBreakdownEntry,
+  type ElectionCandidate,
+  type ElectionCategoryKey,
+  type GlobalSettings,
   type OfflineQueuedItem,
   type PartyCode,
   type PartyConfig,
@@ -37,10 +47,13 @@ import {
 import {
   analyzeResultDiscrepancies,
   getCanonicalApprovedPuResults,
+  getPartyVisualTheme,
+  rollUpCandidateVotesToPartyBuckets,
   summarizeVoteTotals,
-  validateResultFigures,
+  validateCandidateResultFigures,
 } from '../utils/aggregationEngine';
 import { processEvidenceFile } from '../utils/evidenceCompression';
+import { resolveCategoryVoteSlots, type ResolvedCategoryVoteSlot } from '../services/candidateService';
 import {
   clearDraft,
   enqueueOfflineSubmission,
@@ -58,6 +71,8 @@ interface ResultsPageProps {
   results: ResultSubmission[];
   approvedPuResults: ApprovedPuResult[];
   partyConfigs: Record<PartyCode, PartyConfig | null>;
+  electionCandidates?: ElectionCandidate[];
+  settings?: GlobalSettings | null;
   queuedItems?: OfflineQueuedItem[];
   isOnline: boolean;
   onRetrySync?: () => void;
@@ -70,6 +85,8 @@ export function ResultsPage({
   results,
   approvedPuResults,
   partyConfigs,
+  electionCandidates = [],
+  settings = null,
   queuedItems = [],
   isOnline,
   onRetrySync,
@@ -97,11 +114,8 @@ export function ResultsPage({
   const [editingResult, setEditingResult] = useState<ResultSubmission | null>(null);
 
   const [puId, setPuId] = useState(defaultPuId);
-  const [electionCategory, setElectionCategory] = useState<string>(ELECTION_CATEGORY_OPTIONS[0]);
-  const [apcVotes, setApcVotes] = useState('0');
-  const [pdpVotes, setPdpVotes] = useState('0');
-  const [adcVotes, setAdcVotes] = useState('0');
-  const [othersVotes, setOthersVotes] = useState('0');
+  const [electionCategory, setElectionCategory] = useState<ElectionCategoryKey>('PRESIDENTIAL');
+  const [candidateVotesMap, setCandidateVotesMap] = useState<Record<string, string>>({});
   const [registeredVoters, setRegisteredVoters] = useState('0');
   const [accreditedVoters, setAccreditedVoters] = useState('0');
   const [validVotes, setValidVotes] = useState('0');
@@ -115,6 +129,7 @@ export function ResultsPage({
 
   const [reviewConfirmOpen, setReviewConfirmOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [listCategoryFilter, setListCategoryFilter] = useState<'ALL' | ElectionCategoryKey>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | VerificationStatus>('ALL');
   const [search, setSearch] = useState('');
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -136,41 +151,63 @@ export function ResultsPage({
     }
   }, [isPuAgent, user.assignedPollingUnitId, puId, defaultPuId]);
 
-  const draftKey = `result_draft_v2_${user.uid}`;
+  const categorySlots = useMemo(
+    () => resolveCategoryVoteSlots(electionCategory, electionCandidates, partyConfigs),
+    [electionCategory, electionCandidates, partyConfigs]
+  );
+
+  // Ensure every active ballot slot has a numeric string input key
+  useEffect(() => {
+    setCandidateVotesMap((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const slot of categorySlots) {
+        if (next[slot.candidateId] === undefined) {
+          next[slot.candidateId] = '0';
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [categorySlots]);
+
+  const draftKey = `result_draft_v3_${user.uid}_${puId || 'none'}__${electionCategory}`;
 
   useEffect(() => {
-    if (editingResult) return;
+    if (!showForm || editingResult) return;
     let active = true;
-    void loadDraft<Record<string, string>>(draftKey).then((draft) => {
+    void loadDraft<Record<string, unknown>>(draftKey).then((draft) => {
       if (!active || !draft) return;
-      if (!isPuAgent && draft.puId) setPuId(draft.puId);
-      if (draft.apcVotes !== undefined) setApcVotes(draft.apcVotes);
-      if (draft.pdpVotes !== undefined) setPdpVotes(draft.pdpVotes);
-      if (draft.adcVotes !== undefined) setAdcVotes(draft.adcVotes);
-      if (draft.othersVotes !== undefined) setOthersVotes(draft.othersVotes);
-      if (draft.registeredVoters !== undefined) setRegisteredVoters(draft.registeredVoters);
-      if (draft.accreditedVoters !== undefined) setAccreditedVoters(draft.accreditedVoters);
-      if (draft.validVotes !== undefined) setValidVotes(draft.validVotes);
-      if (draft.rejectedVotes !== undefined) setRejectedVotes(draft.rejectedVotes);
-      if (draft.totalVotesCastInput !== undefined) setTotalVotesCastInput(draft.totalVotesCastInput);
-      if (draft.bvasStatus) setBvasStatus(draft.bvasStatus);
-      if (draft.bvasNotes) setBvasNotes(draft.bvasNotes);
-      if (draft.submissionNotes) setSubmissionNotes(draft.submissionNotes);
+      if (draft.candidateVotesMap && typeof draft.candidateVotesMap === 'object') {
+        const loadedMap: Record<string, string> = {};
+        Object.entries(draft.candidateVotesMap as Record<string, unknown>).forEach(([k, v]) => {
+          loadedMap[k] = String(v ?? '0');
+        });
+        setCandidateVotesMap((prev) => ({ ...prev, ...loadedMap }));
+      }
+      if (typeof draft.registeredVoters === 'string') setRegisteredVoters(draft.registeredVoters);
+      if (typeof draft.accreditedVoters === 'string') setAccreditedVoters(draft.accreditedVoters);
+      if (typeof draft.validVotes === 'string') setValidVotes(draft.validVotes);
+      if (typeof draft.rejectedVotes === 'string') setRejectedVotes(draft.rejectedVotes);
+      if (typeof draft.totalVotesCastInput === 'string') {
+        setTotalVotesCastInput(draft.totalVotesCastInput);
+      }
+      if (typeof draft.bvasStatus === 'string' && draft.bvasStatus) setBvasStatus(draft.bvasStatus);
+      if (typeof draft.bvasNotes === 'string') setBvasNotes(draft.bvasNotes);
+      if (typeof draft.submissionNotes === 'string') setSubmissionNotes(draft.submissionNotes);
     });
     return () => {
       active = false;
     };
-  }, [draftKey, editingResult, isPuAgent]);
+  }, [draftKey, showForm, editingResult]);
 
   useEffect(() => {
     if (!showForm || editingResult) return;
     const t = window.setTimeout(() => {
       void saveDraft(draftKey, {
         puId,
-        apcVotes,
-        pdpVotes,
-        adcVotes,
-        othersVotes,
+        electionCategory,
+        candidateVotesMap,
         registeredVoters,
         accreditedVoters,
         validVotes,
@@ -187,10 +224,8 @@ export function ResultsPage({
     editingResult,
     draftKey,
     puId,
-    apcVotes,
-    pdpVotes,
-    adcVotes,
-    othersVotes,
+    electionCategory,
+    candidateVotesMap,
     registeredVoters,
     accreditedVoters,
     validVotes,
@@ -201,13 +236,26 @@ export function ResultsPage({
     submissionNotes,
   ]);
 
+  const candidateInputEntries = useMemo(
+    () =>
+      categorySlots.map((slot) => ({
+        slot,
+        votesStr: candidateVotesMap[slot.candidateId] ?? '0',
+        votesNum: Math.max(0, Math.floor(Number(candidateVotesMap[slot.candidateId] ?? '0') || 0)),
+      })),
+    [categorySlots, candidateVotesMap]
+  );
+
   const validation = useMemo(
     () =>
-      validateResultFigures({
-        apcVotes,
-        pdpVotes,
-        adcVotes,
-        othersVotes,
+      validateCandidateResultFigures({
+        entries: candidateInputEntries.map(({ slot, votesStr }) => ({
+          candidateId: slot.candidateId,
+          partyCode: slot.partyCode,
+          partyName: slot.partyName,
+          candidateName: slot.candidateName,
+          votes: votesStr,
+        })),
         registeredVoters,
         accreditedVoters,
         validVotes,
@@ -215,10 +263,7 @@ export function ResultsPage({
         totalVotesCast: totalVotesCastInput,
       }),
     [
-      apcVotes,
-      pdpVotes,
-      adcVotes,
-      othersVotes,
+      candidateInputEntries,
       registeredVoters,
       accreditedVoters,
       validVotes,
@@ -227,30 +272,83 @@ export function ResultsPage({
     ]
   );
 
+  const rolledUpBuckets = useMemo(
+    () =>
+      rollUpCandidateVotesToPartyBuckets(
+        candidateInputEntries.map(({ slot, votesNum }) => ({
+          partyCode: slot.partyCode,
+          votes: votesNum,
+        }))
+      ),
+    [candidateInputEntries]
+  );
+
+  const candidateBreakdownPayload = useMemo<CandidateVoteBreakdownEntry[]>(
+    () =>
+      candidateInputEntries.map(({ slot, votesNum }) => ({
+        candidateId: slot.candidateId,
+        partyCode: slot.partyCode,
+        partyName: slot.partyName,
+        candidateName: slot.candidateName,
+        votes: votesNum,
+      })),
+    [candidateInputEntries]
+  );
+
+  const candidateVotesRecord = useMemo(() => {
+    const record: Record<string, number> = {};
+    candidateInputEntries.forEach(({ slot, votesNum }) => {
+      record[slot.candidateId] = votesNum;
+    });
+    return record;
+  }, [candidateInputEntries]);
+
   const numericSnapshot = useMemo(
     () => ({
-      apc: Math.floor(Number(apcVotes) || 0),
-      pdp: Math.floor(Number(pdpVotes) || 0),
-      adc: Math.floor(Number(adcVotes) || 0),
-      others: Math.floor(Number(othersVotes) || 0),
+      apc: rolledUpBuckets.apcVotes,
+      pdp: rolledUpBuckets.pdpVotes,
+      adc: rolledUpBuckets.adcVotes,
+      others: rolledUpBuckets.othersVotes,
       reg: Math.floor(Number(registeredVoters) || 0),
       acc: Math.floor(Number(accreditedVoters) || 0),
       valid: Math.floor(Number(validVotes) || 0),
       rej: Math.floor(Number(rejectedVotes) || 0),
       cast: Math.floor(Number(totalVotesCastInput) || 0),
     }),
-    [
-      apcVotes,
-      pdpVotes,
-      adcVotes,
-      othersVotes,
-      registeredVoters,
-      accreditedVoters,
-      validVotes,
-      rejectedVotes,
-      totalVotesCastInput,
-    ]
+    [rolledUpBuckets, registeredVoters, accreditedVoters, validVotes, rejectedVotes, totalVotesCastInput]
   );
+
+  const isSelectedCategoryOpen = isElectionCategoryOpen(settings, electionCategory);
+  const isCategoryClosedForActor =
+    !isSelectedCategoryOpen && user.role !== UserRole.FULL_CONTROL_ADMIN;
+
+  // Check if the selected (puId, electionCategory) already has an active non-rejected sheet when creating new
+  const existingActiveForCategory = useMemo(() => {
+    if (!puId || editingResult) return null;
+    return (
+      results.find(
+        (r) =>
+          r.puId === puId &&
+          normalizeElectionCategory(r.electionCategory) === electionCategory &&
+          r.verificationStatus !== VerificationStatus.REJECTED
+      ) || null
+    );
+  }, [puId, editingResult, results, electionCategory]);
+
+  // Quick status map across the 5 categories for the currently selected PU
+  const categoryStatusForSelectedPu = useMemo(() => {
+    const map: Partial<Record<ElectionCategoryKey, ResultSubmission>> = {};
+    if (!puId) return map;
+    for (const r of results) {
+      if (r.puId !== puId) continue;
+      const cat = normalizeElectionCategory(r.electionCategory);
+      const existing = map[cat];
+      if (!existing || existing.verificationStatus === VerificationStatus.REJECTED) {
+        map[cat] = r;
+      }
+    }
+    return map;
+  }, [puId, results]);
 
   const liveDiscrepancyPreview = useMemo(() => {
     if (!selectedPu) return null;
@@ -281,50 +379,112 @@ export function ResultsPage({
   );
 
   const scopeSummary = useMemo(() => {
+    const categoryCanonical = canonicalApproved.filter(
+      (a) => normalizeElectionCategory(a.electionCategory) === electionCategory
+    );
     const pendingCount = results.filter(
       (r) =>
-        r.verificationStatus === VerificationStatus.SUBMITTED ||
-        r.verificationStatus === VerificationStatus.PENDING_VERIFICATION ||
-        r.verificationStatus === VerificationStatus.UNDER_REVIEW ||
-        r.verificationStatus === VerificationStatus.DISCREPANCY_DETECTED
+        normalizeElectionCategory(r.electionCategory) === electionCategory &&
+        (r.verificationStatus === VerificationStatus.SUBMITTED ||
+          r.verificationStatus === VerificationStatus.PENDING_VERIFICATION ||
+          r.verificationStatus === VerificationStatus.UNDER_REVIEW ||
+          r.verificationStatus === VerificationStatus.DISCREPANCY_DETECTED)
     ).length;
     const expectedCount = selectablePus.length > 0 ? selectablePus.length : pollingUnits.length;
-    return summarizeVoteTotals(canonicalApproved, expectedCount, pendingCount);
-  }, [canonicalApproved, results, selectablePus.length, pollingUnits.length]);
+    const catCandidates = electionCandidates.filter(
+      (c) => normalizeElectionCategory(c.electionCategory) === electionCategory
+    );
+    return summarizeVoteTotals(categoryCanonical, expectedCount, pendingCount, catCandidates);
+  }, [
+    canonicalApproved,
+    results,
+    selectablePus.length,
+    pollingUnits.length,
+    electionCategory,
+    electionCandidates,
+  ]);
 
-  const openNewSubmission = () => {
+  const resetFormVoteValues = useCallback(
+    (cat: ElectionCategoryKey, targetPu: PollingUnit | null) => {
+      const slots = resolveCategoryVoteSlots(cat, electionCandidates, partyConfigs);
+      const zeroMap: Record<string, string> = {};
+      slots.forEach((s) => {
+        zeroMap[s.candidateId] = '0';
+      });
+      setCandidateVotesMap(zeroMap);
+      setRegisteredVoters(String(targetPu?.registeredVoters || 0));
+      setAccreditedVoters('0');
+      setValidVotes('0');
+      setRejectedVotes('0');
+      setTotalVotesCastInput('0');
+      setBvasStatus(BVAS_STATUS_OPTIONS[0]);
+      setBvasNotes('');
+      setSubmissionNotes('');
+      setEc8aBase64(null);
+      setEc8aFileName(null);
+    },
+    [electionCandidates, partyConfigs]
+  );
+
+  const handleSelectCategory = (cat: ElectionCategoryKey) => {
+    setElectionCategory(cat);
+    if (!editingResult) {
+      const targetPu = selectablePus.find((p) => p.id === puId) || null;
+      resetFormVoteValues(cat, targetPu);
+    }
+  };
+
+  const openNewSubmission = (overrideCategory?: ElectionCategoryKey) => {
+    const targetCat = overrideCategory || electionCategory;
     setEditingResult(null);
-    const targetId = defaultPuId;
+    const targetId = puId || defaultPuId;
     setPuId(targetId);
-    setElectionCategory(ELECTION_CATEGORY_OPTIONS[0]);
-    const pu = selectablePus.find((p) => p.id === targetId);
-    setApcVotes('0');
-    setPdpVotes('0');
-    setAdcVotes('0');
-    setOthersVotes('0');
-    setRegisteredVoters(String(pu?.registeredVoters || 0));
-    setAccreditedVoters('0');
-    setValidVotes('0');
-    setRejectedVotes('0');
-    setTotalVotesCastInput('0');
-    setBvasStatus(BVAS_STATUS_OPTIONS[0]);
-    setBvasNotes('');
-    setSubmissionNotes('');
-    setEc8aBase64(null);
-    setEc8aFileName(null);
+    setElectionCategory(targetCat);
+    const pu = selectablePus.find((p) => p.id === targetId) || null;
+    resetFormVoteValues(targetCat, pu);
     setReviewConfirmOpen(false);
     setFeedback(null);
     setShowForm(true);
   };
 
   const openReviseSubmission = (res: ResultSubmission) => {
+    const cat = normalizeElectionCategory(res.electionCategory);
+    const slots: ResolvedCategoryVoteSlot[] = resolveCategoryVoteSlots(
+      cat,
+      electionCandidates,
+      partyConfigs
+    );
+    const initialVotes: Record<string, string> = {};
+    slots.forEach((slot) => {
+      const matched =
+        res.candidateBreakdown?.find((b) => b.candidateId === slot.candidateId) ||
+        res.candidateBreakdown?.find(
+          (b) => b.partyCode.trim().toUpperCase() === slot.partyCode.trim().toUpperCase()
+        );
+      if (matched) {
+        initialVotes[slot.candidateId] = String(matched.votes ?? 0);
+      } else if (
+        typeof res.candidateVotes?.[slot.candidateId] === 'number'
+      ) {
+        initialVotes[slot.candidateId] = String(res.candidateVotes[slot.candidateId]);
+      } else if (!slot.isCustomCandidate) {
+        initialVotes[slot.candidateId] =
+          slot.partyCode === 'APC'
+            ? String(res.apcVotes ?? 0)
+            : slot.partyCode === 'PDP'
+              ? String(res.pdpVotes ?? 0)
+              : slot.partyCode === 'ADC'
+                ? String(res.adcVotes ?? 0)
+                : String(res.othersVotes ?? 0);
+      } else {
+        initialVotes[slot.candidateId] = '0';
+      }
+    });
+
     setEditingResult(res);
     setPuId(res.puId);
-    setElectionCategory(res.electionCategory || ELECTION_CATEGORY_OPTIONS[0]);
-    setApcVotes(String(res.apcVotes ?? 0));
-    setPdpVotes(String(res.pdpVotes ?? 0));
-    setAdcVotes(String(res.adcVotes ?? 0));
-    setOthersVotes(String(res.othersVotes ?? 0));
+    setElectionCategory(cat);
+    setCandidateVotesMap(initialVotes);
     setRegisteredVoters(String(res.registeredVoters));
     setAccreditedVoters(String(res.accreditedVoters));
     setValidVotes(String(res.validVotes));
@@ -362,6 +522,22 @@ export function ResultsPage({
       return;
     }
 
+    if (isCategoryClosedForActor) {
+      setFeedback({
+        type: 'err',
+        text: `${getElectionCategoryLabel(electionCategory)} is currently CLOSED by Full Control Admin.`,
+      });
+      return;
+    }
+
+    if (existingActiveForCategory && !editingResult) {
+      setFeedback({
+        type: 'err',
+        text: `${selectedPu.puCode} already has a ${existingActiveForCategory.verificationStatus.replace(/_/g, ' ')} submission for ${getElectionCategoryLabel(electionCategory, true)}. Open it to revise instead of creating a duplicate.`,
+      });
+      return;
+    }
+
     if (!validation.isValid) {
       setFeedback({ type: 'err', text: validation.errors[0] });
       return;
@@ -375,6 +551,8 @@ export function ResultsPage({
       pdpVotes: numericSnapshot.pdp,
       adcVotes: numericSnapshot.adc,
       othersVotes: numericSnapshot.others,
+      candidateVotes: candidateVotesRecord,
+      candidateBreakdown: candidateBreakdownPayload,
       registeredVoters: numericSnapshot.reg,
       accreditedVoters: numericSnapshot.acc,
       validVotes: numericSnapshot.valid,
@@ -391,6 +569,7 @@ export function ResultsPage({
     };
 
     const deterministicRevId = editingResult ? `res_rev_${editingResult.id}` : undefined;
+    const catShort = getElectionCategoryLabel(electionCategory, true);
 
     if (!isOnline) {
       await enqueueOfflineSubmission({
@@ -402,7 +581,7 @@ export function ResultsPage({
         puName: selectedPu.name,
         lgaId: selectedPu.lgaId,
         wardId: selectedPu.wardId,
-        summary: `${asDraft ? 'Draft' : 'Result'} (APC ${numericSnapshot.apc}, PDP ${numericSnapshot.pdp}, ADC ${numericSnapshot.adc}, OTH ${numericSnapshot.others} · Total ${numericSnapshot.cast}) for ${selectedPu.puCode}`,
+        summary: `${asDraft ? 'Draft' : 'Result'} [${catShort}] (APC ${numericSnapshot.apc}, PDP ${numericSnapshot.pdp}, ADC ${numericSnapshot.adc}, OTH ${numericSnapshot.others} · Total ${numericSnapshot.cast}) for ${selectedPu.puCode}`,
         payload,
         status: 'PENDING_SYNC',
       });
@@ -411,7 +590,7 @@ export function ResultsPage({
       }
       setFeedback({
         type: 'ok',
-        text: `Saved offline on this device. This ${asDraft ? 'draft' : 'result'} will synchronize automatically once internet connectivity returns.`,
+        text: `Saved ${catShort} ${asDraft ? 'draft' : 'result'} offline on this device. It will synchronize automatically once internet connectivity returns.`,
       });
       setReviewConfirmOpen(false);
       setShowForm(false);
@@ -421,17 +600,24 @@ export function ResultsPage({
     }
 
     try {
-      await submitPollingUnitResult(user, selectedPu, payload, editingResult, undefined, results);
+      await submitPollingUnitResult(
+        user,
+        selectedPu,
+        { ...payload, globalSettings: settings },
+        editingResult,
+        undefined,
+        results
+      );
       if (!editingResult) {
         await clearDraft(draftKey);
       }
       setFeedback({
         type: 'ok',
         text: asDraft
-          ? `Result draft saved for ${selectedPu.puCode}.`
+          ? `${catShort} result draft saved for ${selectedPu.puCode}.`
           : liveDiscrepancyPreview?.hasDiscrepancy
-            ? `Result recorded for ${selectedPu.puCode} with automated discrepancy flag(s) queued for Verification Officer review.`
-            : `Official result confirmed and recorded for ${selectedPu.puCode}.`,
+            ? `${catShort} result recorded for ${selectedPu.puCode} with automated discrepancy flag(s) queued for Verification Officer review.`
+            : `${catShort} official result confirmed and recorded for ${selectedPu.puCode}.`,
       });
       setReviewConfirmOpen(false);
       setShowForm(false);
@@ -447,7 +633,7 @@ export function ResultsPage({
           puName: selectedPu.name,
           lgaId: selectedPu.lgaId,
           wardId: selectedPu.wardId,
-          summary: `${asDraft ? 'Draft' : 'Result'} (Total ${numericSnapshot.cast}) for ${selectedPu.puCode}`,
+          summary: `${asDraft ? 'Draft' : 'Result'} [${catShort}] (Total ${numericSnapshot.cast}) for ${selectedPu.puCode}`,
           payload,
           status: 'PENDING_SYNC',
         });
@@ -475,6 +661,20 @@ export function ResultsPage({
     setFeedback(null);
     if (!selectedPu) {
       setFeedback({ type: 'err', text: 'Select a valid polling unit first.' });
+      return;
+    }
+    if (isCategoryClosedForActor) {
+      setFeedback({
+        type: 'err',
+        text: `${getElectionCategoryLabel(electionCategory)} is currently CLOSED by Full Control Admin.`,
+      });
+      return;
+    }
+    if (existingActiveForCategory && !editingResult) {
+      setFeedback({
+        type: 'err',
+        text: `${selectedPu.puCode} already has a ${existingActiveForCategory.verificationStatus.replace(/_/g, ' ')} submission for ${getElectionCategoryLabel(electionCategory, true)}.`,
+      });
       return;
     }
     if (!validation.isValid) {
@@ -512,6 +712,12 @@ export function ResultsPage({
   const filteredResults = useMemo(() => {
     const q = search.trim().toLowerCase();
     return results.filter((r) => {
+      if (
+        listCategoryFilter !== 'ALL' &&
+        normalizeElectionCategory(r.electionCategory) !== listCategoryFilter
+      ) {
+        return false;
+      }
       if (statusFilter !== 'ALL' && r.verificationStatus !== statusFilter) return false;
       if (!q) return true;
       return (
@@ -521,7 +727,7 @@ export function ResultsPage({
         r.submittedByName.toLowerCase().includes(q)
       );
     });
-  }, [results, statusFilter, search]);
+  }, [results, listCategoryFilter, statusFilter, search]);
 
   const canRevise = (r: ResultSubmission) => {
     if (r.verificationStatus === VerificationStatus.VERIFIED) {
@@ -537,13 +743,6 @@ export function ResultsPage({
     );
   };
 
-  const partyInputValues: Record<PartyCode, { value: string; setter: (v: string) => void }> = {
-    APC: { value: apcVotes, setter: setApcVotes },
-    PDP: { value: pdpVotes, setter: setPdpVotes },
-    ADC: { value: adcVotes, setter: setAdcVotes },
-    OTHERS: { value: othersVotes, setter: setOthersVotes },
-  };
-
   return (
     <div className="space-y-3.5 sm:space-y-4">
       {/* Header Bar */}
@@ -553,20 +752,105 @@ export function ResultsPage({
             Polling Unit Results &amp; Form EC8A Registry
           </h2>
           <p className="mt-0.5 text-xs text-slate-600">
-            Strictly captures votes for the 4 fixed parties (APC, PDP, ADC, OTHERS), validates totals
-            explicitly, and preserves an immutable audit &amp; revision log.
+            Supports Stage One (Federal) &amp; Stage Two (State) election categories independently
+            per Polling Unit, with mathematical validation and immutable revision tracking.
           </p>
         </div>
         {selectablePus.length > 0 ? (
           <button
             type="button"
-            onClick={openNewSubmission}
+            onClick={() => openNewSubmission()}
             className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-2 rounded-lg bg-[#06452F] px-4 py-2 text-sm font-medium text-white hover:bg-[#043B29] whitespace-nowrap"
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
-            <span>Submit PU Result</span>
+            <span>Submit {getElectionCategoryLabel(electionCategory, true)} Result</span>
           </button>
         ) : null}
+      </div>
+
+      {/* Two-Stage & 5-Category Selector */}
+      <div className="fdmis-surface p-3 sm:p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-700">
+            Election Stage &amp; Category Selection
+          </p>
+          {selectedPu ? (
+            <span className="font-mono text-[11px] text-slate-600">
+              Active PU: <strong>{selectedPu.puCode}</strong> ({selectedPu.name})
+            </span>
+          ) : null}
+        </div>
+        <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+          {ELECTION_STAGES.map((stage) => (
+            <div
+              key={stage.key}
+              className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 space-y-2"
+            >
+              <p className="px-1 text-[11px] font-bold uppercase tracking-wide text-[#06452F]">
+                {stage.label}
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {stage.categories.map((catKey) => {
+                  const meta = ELECTION_CATEGORY_META[catKey];
+                  const active = electionCategory === catKey;
+                  const catOpen = isElectionCategoryOpen(settings, catKey);
+                  const existing = categoryStatusForSelectedPu[catKey];
+                  return (
+                    <button
+                      key={catKey}
+                      type="button"
+                      onClick={() => handleSelectCategory(catKey)}
+                      className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                        active
+                          ? 'border-[#06452F] bg-[#06452F] text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span>{meta.shortLabel}</span>
+                      <span
+                        className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                          active
+                            ? catOpen
+                              ? 'bg-white/20 text-white'
+                              : 'bg-red-500/80 text-white'
+                            : catOpen
+                              ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                              : 'bg-red-50 text-red-800 border border-red-200'
+                        }`}
+                      >
+                        {catOpen ? (
+                          <Unlock className="h-2.5 w-2.5" aria-hidden="true" />
+                        ) : (
+                          <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                        )}
+                        <span>{catOpen ? 'OPEN' : 'CLOSED'}</span>
+                      </span>
+                      {existing ? (
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                            existing.verificationStatus === VerificationStatus.VERIFIED
+                              ? active
+                                ? 'bg-emerald-300 text-emerald-950'
+                                : 'bg-emerald-100 text-emerald-900'
+                              : active
+                                ? 'bg-amber-300 text-amber-950'
+                                : 'bg-amber-100 text-amber-900'
+                          }`}
+                        >
+                          {existing.verificationStatus === VerificationStatus.VERIFIED
+                            ? 'Verified'
+                            : existing.verificationStatus === VerificationStatus.DRAFT
+                              ? 'Draft'
+                              : 'Submitted'}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </div>
       </div>
 
       {/* PU Agent missing assignment advisory */}
@@ -600,10 +884,10 @@ export function ResultsPage({
       <ResultBarChart
         title={
           isPuAgent
-            ? 'Assigned Polling Unit Verified Result'
-            : 'Verified Party Standings (Authorized Scope)'
+            ? `Assigned PU Verified Result · ${getElectionCategoryLabel(electionCategory, true)}`
+            : `Verified Standings · ${ELECTION_CATEGORY_META[electionCategory].label}`
         }
-        subtitle={`Based strictly on ${scopeSummary.verifiedPuCount} verified polling unit(s) out of ${scopeSummary.expectedPuCount} in scope.`}
+        subtitle={`Based strictly on ${scopeSummary.verifiedPuCount} verified polling unit(s) out of ${scopeSummary.expectedPuCount} in scope for ${ELECTION_CATEGORY_META[electionCategory].shortLabel}.`}
         summary={scopeSummary}
         partyConfigs={partyConfigs}
       />
@@ -616,11 +900,17 @@ export function ResultsPage({
         >
           <div className="flex items-center justify-between border-b border-slate-100 pb-3">
             <div>
-              <h3 className="font-display text-sm font-semibold text-slate-900">
-                {editingResult
-                  ? `Revise Submission v${editingResult.version + 1} · ${editingResult.puCode}`
-                  : 'New Polling Unit Result & Form EC8A Submission'}
-              </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-display text-sm font-semibold text-slate-900">
+                  {editingResult
+                    ? `Revise Submission v${editingResult.version + 1} · ${editingResult.puCode}`
+                    : 'New Polling Unit Result & Form EC8A Submission'}
+                </h3>
+                <span className="rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[10px] font-bold text-[#06452F]">
+                  {ELECTION_CATEGORY_META[electionCategory].stageLabel} ·{' '}
+                  {ELECTION_CATEGORY_META[electionCategory].shortLabel}
+                </span>
+              </div>
               {editingResult?.reviewNote ? (
                 <p className="mt-1 text-xs font-medium text-amber-800">
                   Reviewer Note: {editingResult.reviewNote}
@@ -639,6 +929,58 @@ export function ResultsPage({
               <X className="h-4 w-4" />
             </button>
           </div>
+
+          {/* Closed Category / Existing Conflict Advisory */}
+          {isCategoryClosedForActor ? (
+            <div className="flex items-start gap-2.5 rounded-lg border border-red-300 bg-red-50 p-3.5 text-xs text-red-950">
+              <Lock className="mt-0.5 h-4 w-4 shrink-0 text-red-700" aria-hidden="true" />
+              <div>
+                <p className="font-semibold">
+                  {ELECTION_CATEGORY_META[electionCategory].label} is CLOSED
+                </p>
+                <p className="mt-0.5">
+                  New submissions and resubmissions for this election category are currently closed
+                  by the Full Control Admin. Previously submitted and verified sheets remain preserved.
+                </p>
+              </div>
+            </div>
+          ) : null}
+
+          {existingActiveForCategory && !editingResult ? (
+            <div
+              className={`flex flex-col justify-between gap-2.5 rounded-lg border p-3.5 text-xs sm:flex-row sm:items-center ${
+                existingActiveForCategory.verificationStatus === VerificationStatus.VERIFIED
+                  ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+                  : 'border-amber-300 bg-amber-50 text-amber-950'
+              }`}
+            >
+              <div className="flex items-start gap-2">
+                <Lock className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <div>
+                  <p className="font-semibold">
+                    {existingActiveForCategory.verificationStatus === VerificationStatus.VERIFIED
+                      ? `Verified & Locked for ${ELECTION_CATEGORY_META[electionCategory].shortLabel}`
+                      : `Active ${existingActiveForCategory.verificationStatus.replace(/_/g, ' ')} Sheet Exists`}
+                  </p>
+                  <p className="mt-0.5">
+                    {selectedPu?.puCode} already has a sheet for this election category (v
+                    {existingActiveForCategory.version}). Duplicate submissions are blocked to
+                    protect collation integrity.
+                  </p>
+                </div>
+              </div>
+              {canRevise(existingActiveForCategory) ? (
+                <button
+                  type="button"
+                  onClick={() => openReviseSubmission(existingActiveForCategory)}
+                  className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-amber-400 bg-white px-3 py-1.5 font-semibold text-amber-950 hover:bg-amber-100"
+                >
+                  <ClipboardCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Open Existing Sheet</span>
+                </button>
+              ) : null}
+            </div>
+          ) : null}
 
           {/* Polling Unit & Election Category Selector */}
           <div className="grid gap-3 sm:grid-cols-2">
@@ -671,64 +1013,111 @@ export function ResultsPage({
 
             <div>
               <label htmlFor="res-category" className="block text-xs font-medium text-slate-700">
-                Election Category *
+                Election Stage &amp; Category *
               </label>
               <select
                 id="res-category"
+                disabled={Boolean(editingResult)}
                 value={electionCategory}
-                onChange={(e) => setElectionCategory(e.target.value)}
-                className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900"
+                onChange={(e) =>
+                  handleSelectCategory(normalizeElectionCategory(e.target.value))
+                }
+                className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 disabled:bg-slate-100"
               >
-                {ELECTION_CATEGORY_OPTIONS.map((cat) => (
-                  <option key={cat} value={cat}>
-                    {cat}
-                  </option>
+                {ELECTION_STAGES.map((stage) => (
+                  <optgroup key={stage.key} label={stage.label}>
+                    {stage.categories.map((catKey) => (
+                      <option key={catKey} value={catKey}>
+                        {ELECTION_CATEGORY_META[catKey].label}{' '}
+                        {isElectionCategoryOpen(settings, catKey) ? '(OPEN)' : '(CLOSED)'}
+                      </option>
+                    ))}
+                  </optgroup>
                 ))}
               </select>
             </div>
           </div>
 
-          {/* Fixed 4 Political Parties Entry Grid */}
+          {/* Per-Category Candidate / Party Vote Entries Grid */}
           <div className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs font-semibold uppercase tracking-wide text-slate-700">
-                Party Vote Entries (All 4 Required — Enter 0 Where Applicable)
+                {categorySlots.some((s) => s.isCustomCandidate)
+                  ? `Candidate Vote Entries (${categorySlots.length} Registered Candidates — Enter 0 Where Applicable)`
+                  : 'Party Vote Entries (All 4 Required — Enter 0 Where Applicable)'}
               </p>
               <span className="font-mono text-xs font-semibold text-[#06452F] tabular-nums">
-                Party Total: {validation.partySum.toLocaleString()}
+                Candidate/Party Total: {validation.partySum.toLocaleString()}
               </span>
             </div>
 
             <div className="grid gap-3 sm:grid-cols-2">
-              {FIXED_PARTIES.map((party) => {
-                const binding = partyInputValues[party.code];
-                const cfg = partyConfigs[party.code];
+              {categorySlots.map((slot) => {
+                const val = candidateVotesMap[slot.candidateId] ?? '0';
+                const fixedCfg = slot.linkedFixedPartyCode
+                  ? partyConfigs[slot.linkedFixedPartyCode]
+                  : null;
                 return (
                   <div
-                    key={party.code}
+                    key={slot.candidateId}
                     className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/60 p-3"
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
-                      <PartyLogo partyCode={party.code} partyConfig={cfg} size="md" />
+                      {slot.linkedFixedPartyCode ? (
+                        <PartyLogo
+                          partyCode={slot.linkedFixedPartyCode}
+                          partyConfig={fixedCfg}
+                          size="md"
+                        />
+                      ) : (
+                        <span
+                          className={`inline-flex h-10 min-w-[44px] shrink-0 items-center justify-center rounded-lg border px-1.5 font-mono text-xs font-bold ${slot.badgeClass}`}
+                        >
+                          {slot.partyCode}
+                        </span>
+                      )}
                       <div className="min-w-0">
-                        <p className="font-mono text-xs font-bold text-slate-900">{party.code}</p>
-                        <p className="truncate text-xs text-slate-600">{party.name}</p>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-xs font-bold text-slate-900">
+                            {slot.partyCode}
+                          </span>
+                          {slot.isCustomCandidate ? (
+                            <span className="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[9px] text-slate-700">
+                              #{slot.ballotOrder}
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className="truncate text-xs font-medium text-slate-800">
+                          {slot.isCustomCandidate ? slot.candidateName : slot.partyName}
+                        </p>
+                        {slot.isCustomCandidate ? (
+                          <p className="truncate text-[11px] text-slate-500">
+                            {slot.partyName}
+                            {slot.runningMateName ? ` · ${slot.runningMateName}` : ''}
+                          </p>
+                        ) : null}
                       </div>
                     </div>
                     <div className="w-28 shrink-0">
-                      <label htmlFor={`party-votes-${party.code}`} className="sr-only">
-                        {party.code} votes
+                      <label htmlFor={`cand-votes-${slot.candidateId}`} className="sr-only">
+                        {slot.partyCode} {slot.candidateName} votes
                       </label>
                       <input
-                        id={`party-votes-${party.code}`}
+                        id={`cand-votes-${slot.candidateId}`}
                         type="number"
                         min={0}
                         max={50000}
                         step={1}
                         required
-                        value={binding.value}
-                        onChange={(e) => binding.setter(e.target.value)}
-                        className="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 text-right font-mono text-sm font-semibold text-slate-900 tabular-nums focus:border-[#06452F] focus:outline-none"
+                        disabled={isCategoryClosedForActor || Boolean(existingActiveForCategory && !editingResult)}
+                        value={val}
+                        onChange={(e) =>
+                          setCandidateVotesMap((prev) => ({
+                            ...prev,
+                            [slot.candidateId]: e.target.value,
+                          }))
+                        }
+                        className="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 text-right font-mono text-sm font-semibold text-slate-900 tabular-nums focus:border-[#06452F] focus:outline-none disabled:bg-slate-100"
                       />
                     </div>
                   </div>
@@ -938,7 +1327,12 @@ export function ResultsPage({
             {!editingResult || editingResult.verificationStatus === VerificationStatus.DRAFT ? (
               <button
                 type="button"
-                disabled={submitting || !validation.isValid}
+                disabled={
+                  submitting ||
+                  !validation.isValid ||
+                  isCategoryClosedForActor ||
+                  Boolean(existingActiveForCategory && !editingResult)
+                }
                 onClick={() => void executeSubmit(true)}
                 className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
               >
@@ -948,7 +1342,12 @@ export function ResultsPage({
             ) : null}
             <button
               type="submit"
-              disabled={submitting || !validation.isValid}
+              disabled={
+                submitting ||
+                !validation.isValid ||
+                isCategoryClosedForActor ||
+                Boolean(existingActiveForCategory && !editingResult)
+              }
               className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#06452F] px-4 py-2 text-sm font-medium text-white hover:bg-[#043B29] disabled:opacity-50"
             >
               <Send className="h-4 w-4" aria-hidden="true" />
@@ -966,7 +1365,7 @@ export function ResultsPage({
 
       {/* Filter Bar */}
       <div className="flex flex-col gap-3 fdmis-surface p-3 sm:p-3.5 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex flex-1 flex-col gap-3 sm:flex-row sm:items-center">
+        <div className="flex flex-1 flex-wrap items-center gap-3">
           <input
             type="search"
             value={search}
@@ -974,6 +1373,25 @@ export function ResultsPage({
             placeholder="Search PU code, polling unit, ward, or agent..."
             className="min-h-[44px] w-full rounded-lg border border-slate-300 px-3 text-sm sm:max-w-xs"
           />
+          <select
+            aria-label="Filter by election category"
+            value={listCategoryFilter}
+            onChange={(e) =>
+              setListCategoryFilter(e.target.value as 'ALL' | ElectionCategoryKey)
+            }
+            className="min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 text-sm"
+          >
+            <option value="ALL">All Categories</option>
+            {ELECTION_STAGES.map((stage) => (
+              <optgroup key={stage.key} label={stage.shortLabel}>
+                {stage.categories.map((catKey) => (
+                  <option key={catKey} value={catKey}>
+                    {ELECTION_CATEGORY_META[catKey].shortLabel}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+          </select>
           <select
             aria-label="Filter by verification status"
             value={statusFilter}
@@ -1076,9 +1494,9 @@ export function ResultsPage({
                       <span className="font-mono text-[11px] text-slate-500">
                         v{res.version}
                       </span>
-                      {res.electionCategory ? (
-                        <span className="text-[11px] text-slate-500">· {res.electionCategory}</span>
-                      ) : null}
+                      <span className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+                        {getElectionCategoryLabel(res.electionCategory, true)}
+                      </span>
                     </div>
                     <h3 className="mt-1 font-display text-sm font-semibold text-slate-900">
                       {res.puName}
@@ -1116,27 +1534,76 @@ export function ResultsPage({
                   </div>
                 </div>
 
-                {/* 4 Fixed Party Vote Pills */}
-                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                  {FIXED_PARTIES.map((p) => (
-                    <div
-                      key={p.code}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2"
-                    >
-                      <div className="flex min-w-0 items-center gap-2">
-                        <PartyLogo
-                          partyCode={p.code}
-                          partyConfig={partyConfigs[p.code]}
-                          size="xs"
-                        />
-                        <span className="font-mono text-xs font-bold text-slate-900">{p.code}</span>
+                {/* Candidate / Party Vote Pills */}
+                {res.candidateBreakdown && res.candidateBreakdown.length > 0 ? (
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    {res.candidateBreakdown.map((entry) => {
+                      const upperCode = entry.partyCode.trim().toUpperCase();
+                      const isFixed =
+                        upperCode === 'APC' ||
+                        upperCode === 'PDP' ||
+                        upperCode === 'ADC' ||
+                        upperCode === 'OTHERS';
+                      const visual = getPartyVisualTheme(upperCode);
+                      return (
+                        <div
+                          key={`${entry.candidateId}_${entry.partyCode}`}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            {isFixed ? (
+                              <PartyLogo
+                                partyCode={upperCode as PartyCode}
+                                partyConfig={partyConfigs[upperCode as PartyCode]}
+                                size="xs"
+                              />
+                            ) : (
+                              <span
+                                className={`rounded border px-1 py-0.5 font-mono text-[10px] font-bold ${visual.badgeClass}`}
+                              >
+                                {upperCode}
+                              </span>
+                            )}
+                            <div className="min-w-0">
+                              <p className="font-mono text-xs font-bold text-slate-900">
+                                {upperCode}
+                              </p>
+                              {entry.candidateName && entry.candidateName !== entry.partyName ? (
+                                <p className="truncate text-[10px] text-slate-600">
+                                  {entry.candidateName}
+                                </p>
+                              ) : null}
+                            </div>
+                          </div>
+                          <span className="font-mono text-sm font-bold text-slate-900 tabular-nums">
+                            {Number(entry.votes ?? 0).toLocaleString()}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    {FIXED_PARTIES.map((p) => (
+                      <div
+                        key={p.code}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <PartyLogo
+                            partyCode={p.code}
+                            partyConfig={partyConfigs[p.code]}
+                            size="xs"
+                          />
+                          <span className="font-mono text-xs font-bold text-slate-900">{p.code}</span>
+                        </div>
+                        <span className="font-mono text-sm font-bold text-slate-900 tabular-nums">
+                          {partyScores[p.code].toLocaleString()}
+                        </span>
                       </div>
-                      <span className="font-mono text-sm font-bold text-slate-900 tabular-nums">
-                        {partyScores[p.code].toLocaleString()}
-                      </span>
-                    </div>
-                  ))}
-                </div>
+                    ))}
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
                   <div className="rounded-lg border border-slate-100 bg-slate-50 px-3 py-2">
@@ -1215,10 +1682,11 @@ export function ResultsPage({
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div>
                 <h3 className="font-display text-base font-semibold text-slate-900">
-                  Review &amp; Confirm PU Result
+                  Review &amp; Confirm PU Result · {getElectionCategoryLabel(electionCategory, true)}
                 </h3>
                 <p className="text-xs text-slate-500">
-                  {selectedPu.puCode} · {selectedPu.name} ({selectedPu.wardName})
+                  {selectedPu.puCode} · {selectedPu.name} ({selectedPu.wardName}) ·{' '}
+                  {ELECTION_CATEGORY_META[electionCategory].label}
                 </p>
               </div>
               <button
@@ -1234,37 +1702,42 @@ export function ResultsPage({
             <div className="mt-4 space-y-4 text-xs">
               <div className="space-y-2">
                 <p className="font-semibold uppercase tracking-wide text-slate-500">
-                  Party Votes Summary
+                  Candidate &amp; Party Votes Summary
                 </p>
                 <div className="grid grid-cols-2 gap-2">
-                  {FIXED_PARTIES.map((p) => {
-                    const score =
-                      p.code === 'APC'
-                        ? numericSnapshot.apc
-                        : p.code === 'PDP'
-                          ? numericSnapshot.pdp
-                          : p.code === 'ADC'
-                            ? numericSnapshot.adc
-                            : numericSnapshot.others;
-                    return (
-                      <div
-                        key={p.code}
-                        className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2"
-                      >
-                        <div className="flex items-center gap-2">
+                  {candidateInputEntries.map(({ slot, votesNum }) => (
+                    <div
+                      key={slot.candidateId}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        {slot.linkedFixedPartyCode ? (
                           <PartyLogo
-                            partyCode={p.code}
-                            partyConfig={partyConfigs[p.code]}
+                            partyCode={slot.linkedFixedPartyCode}
+                            partyConfig={partyConfigs[slot.linkedFixedPartyCode]}
                             size="xs"
                           />
-                          <span className="font-mono font-bold text-slate-900">{p.code}</span>
+                        ) : (
+                          <span
+                            className={`rounded border px-1 py-0.5 font-mono text-[10px] font-bold ${slot.badgeClass}`}
+                          >
+                            {slot.partyCode}
+                          </span>
+                        )}
+                        <div className="min-w-0">
+                          <p className="font-mono font-bold text-slate-900">{slot.partyCode}</p>
+                          {slot.isCustomCandidate ? (
+                            <p className="truncate text-[10px] text-slate-600">
+                              {slot.candidateName}
+                            </p>
+                          ) : null}
                         </div>
-                        <span className="font-mono text-sm font-bold text-slate-900 tabular-nums">
-                          {score.toLocaleString()}
-                        </span>
                       </div>
-                    );
-                  })}
+                      <span className="font-mono text-sm font-bold text-slate-900 tabular-nums">
+                        {votesNum.toLocaleString()}
+                      </span>
+                    </div>
+                  ))}
                 </div>
               </div>
 
@@ -1351,7 +1824,10 @@ export function ResultsPage({
                 <h3 className="font-display text-base font-semibold text-slate-900">
                   Immutable Result Revision History · {historyTarget.puCode}
                 </h3>
-                <p className="text-xs text-slate-500">{historyTarget.puName}</p>
+                <p className="text-xs text-slate-500">
+                  {historyTarget.puName} ·{' '}
+                  {getElectionCategoryLabel(historyTarget.electionCategory)}
+                </p>
               </div>
               <button
                 type="button"
@@ -1382,7 +1858,13 @@ export function ResultsPage({
                         {formatFirestoreTime(entry.createdAt)}
                       </span>
                     </div>
-                    {typeof entry.apcVotes === 'number' ? (
+                    {entry.candidateBreakdown && entry.candidateBreakdown.length > 0 ? (
+                      <p className="font-mono font-medium text-slate-800 tabular-nums">
+                        {entry.candidateBreakdown
+                          .map((b) => `${b.partyCode}: ${b.votes}`)
+                          .join(' · ')}
+                      </p>
+                    ) : typeof entry.apcVotes === 'number' ? (
                       <p className="font-mono font-medium text-slate-800 tabular-nums">
                         APC: {entry.apcVotes} · PDP: {entry.pdpVotes ?? 0} · ADC:{' '}
                         {entry.adcVotes ?? 0} · OTHERS: {entry.othersVotes ?? 0}

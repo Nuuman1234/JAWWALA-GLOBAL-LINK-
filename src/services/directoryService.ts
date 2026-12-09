@@ -1,6 +1,7 @@
 import {
   collection,
   doc,
+  getDoc,
   getDocs,
   limit,
   onSnapshot,
@@ -1708,6 +1709,7 @@ export function subscribeToPublicLocationCatalog(
   onError?: (err: Error) => void,
   onSourceChange?: (source: 'bundled' | 'cached' | 'live') => void
 ): Unsubscribe {
+  let active = true;
   let receivedLive = false;
   let currentCatalog = buildBundledLocationCatalog();
 
@@ -1715,6 +1717,7 @@ export function subscribeToPublicLocationCatalog(
   if (onSourceChange) onSourceChange('bundled');
 
   void loadGlobalSnapshot<LocationCatalogLga[]>('locationCatalog').then((cached) => {
+    if (!active) return;
     if (!receivedLive && Array.isArray(cached) && cached.some(isCatalogEntryValid)) {
       currentCatalog = mergeLocationCatalog(currentCatalog, cached);
       onData(currentCatalog);
@@ -1725,29 +1728,38 @@ export function subscribeToPublicLocationCatalog(
     }
   });
 
-  return onSnapshot(
-    collection(db, 'location_catalog'),
-    (snapshot) => {
-      const serverItems = sortLocationCatalog(
-        snapshot.docs
-          .map((d) => d.data() as LocationCatalogLga)
-          .filter(isCatalogEntryValid)
-      );
-      if (serverItems.length > 0) {
-        receivedLive = true;
-        currentCatalog = mergeLocationCatalog(currentCatalog, serverItems);
-        void saveGlobalSnapshot('locationCatalog', currentCatalog);
-        onData(currentCatalog);
-        if (onSourceChange) onSourceChange('live');
-      }
-      // If server collection is empty or stale offline, NEVER erase local bundled/cached directory!
-    },
-    (error) => {
-      if (onError) {
-        onError(error instanceof Error ? error : new Error(String(error)));
-      }
-    }
-  );
+  if (typeof navigator === 'undefined' || navigator.onLine) {
+    void Promise.all([
+      getDoc(doc(db, 'location_catalog', 'funtua')),
+      getDoc(doc(db, 'location_catalog', 'dandume')),
+    ])
+      .then((snaps) => {
+        if (!active) return;
+        const serverItems = sortLocationCatalog(
+          snaps
+            .filter((s) => s.exists())
+            .map((s) => s.data() as LocationCatalogLga)
+            .filter(isCatalogEntryValid)
+        );
+        if (serverItems.length > 0) {
+          receivedLive = true;
+          currentCatalog = mergeLocationCatalog(currentCatalog, serverItems);
+          void saveGlobalSnapshot('locationCatalog', currentCatalog);
+          onData(currentCatalog);
+          if (onSourceChange) onSourceChange('live');
+        }
+      })
+      .catch((error) => {
+        if (!active) return;
+        if (onError) {
+          onError(error instanceof Error ? error : new Error(String(error)));
+        }
+      });
+  }
+
+  return () => {
+    active = false;
+  };
 }
 
 export async function fetchPublicLocationCatalogWithStatus(): Promise<{
@@ -1755,10 +1767,19 @@ export async function fetchPublicLocationCatalogWithStatus(): Promise<{
   updatedFromServer: boolean;
 }> {
   const baseline = await getEffectiveLocationCatalog();
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { catalog: baseline, updatedFromServer: false };
+  }
   try {
-    const snap = await getDocs(collection(db, 'location_catalog'));
+    const snaps = await Promise.all([
+      getDoc(doc(db, 'location_catalog', 'funtua')),
+      getDoc(doc(db, 'location_catalog', 'dandume')),
+    ]);
     const serverItems = sortLocationCatalog(
-      snap.docs.map((d) => d.data() as LocationCatalogLga).filter(isCatalogEntryValid)
+      snaps
+        .filter((s) => s.exists())
+        .map((s) => s.data() as LocationCatalogLga)
+        .filter(isCatalogEntryValid)
     );
     if (serverItems.length > 0) {
       const merged = mergeLocationCatalog(baseline, serverItems);
